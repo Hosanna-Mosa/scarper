@@ -1,45 +1,55 @@
 /** @type {import('tailwindcss').Config} */
 export default {
   darkMode: 'class',
-  content: ['./index.html', './src/**/*.{js,jsx,ts,tsx}'],
+  content: [
+    "./index.html",
+    "./src/**/*.{js,ts,jsx,tsx}",
+  ],
   theme: {
     extend: {
       colors: {
-        primary: '#00182f',
-        'primary-container': '#0f2d4a',
-        secondary: '#006688',
-        'secondary-container': '#00c1fd',
-        'on-surface': '#1a1c1e',
-        'on-surface-variant': '#43474d',
-        outline: '#73777e',
-        'outline-variant': '#c3c6ce',
-        surface: '#faf9fc',
-        background: '#faf9fc',
-        error: '#ba1a1a',
-        'error-container': '#ffdad6',
-      },
-      borderRadius: {
-        DEFAULT: '0.25rem',
-        lg: '0.5rem',
-        xl: '0.75rem',
-        full: '9999px',
-      },
-      spacing: {
-        'container-padding': '24px',
-        'card-gap': '20px',
+        background: "hsl(var(--background))",
+        foreground: "hsl(var(--foreground))",
+        card: {
+          DEFAULT: "hsl(var(--card))",
+          foreground: "hsl(var(--card-foreground))",
+          border: "hsl(var(--card-border))"
+        },
+        primary: {
+          DEFAULT: "hsl(var(--primary))",
+          hover: "hsl(var(--primary-hover))",
+          foreground: "hsl(var(--foreground))"
+        },
+        secondary: {
+          DEFAULT: "hsl(var(--secondary))",
+          hover: "hsl(var(--secondary-hover))",
+          foreground: "hsl(var(--foreground))"
+        },
+        accent: {
+          DEFAULT: "hsl(var(--accent))",
+          foreground: "hsl(var(--accent-foreground))"
+        },
+        muted: {
+          DEFAULT: "hsl(var(--muted))",
+          foreground: "hsl(var(--muted-foreground))"
+        },
+        status: {
+          new: "hsl(var(--color-new))",
+          qualified: "hsl(var(--color-qualified))",
+          interested: "hsl(var(--color-interested))",
+          followup: "hsl(var(--color-followup))",
+          lost: "hsl(var(--color-lost))"
+        }
       },
       fontFamily: {
-        'display-lg': ['Plus Jakarta Sans', 'sans-serif'],
-        'display-md': ['Plus Jakarta Sans', 'sans-serif'],
-        'body-md': ['Manrope', 'sans-serif'],
-        'data-mono': ['Space Grotesk', 'monospace'],
+        sans: ["Inter", "system-ui", "sans-serif"],
+        brand: ["Outfit", "sans-serif"]
       },
-      fontSize: {
-        'display-lg': ['2rem', { lineHeight: '2.5rem', fontWeight: '700' }],
-        'display-md': ['1.5rem', { lineHeight: '2rem', fontWeight: '700' }],
-        'body-md': ['0.875rem', { lineHeight: '1.25rem' }],
-      },
+      borderRadius: {
+        lg: "8px",
+        xl: "12px"
+      }
     },
   },
   plugins: [],
-};
+}

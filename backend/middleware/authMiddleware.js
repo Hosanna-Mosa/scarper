@@ -16,17 +16,30 @@ const protect = async (req, res, next) => {
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
       // Get user from the token
-      req.user = await User.findById(decoded.id).select('-otp');
+      req.user = await User.findById(decoded.id).select('-password');
+
+      if (!req.user) {
+        return res.status(401).json({ message: 'Not authorized, user account not found' });
+      }
+
+      // Check account activity & suspension status
+      if (req.user.status === 'inactive' || req.user.isActive === false) {
+        return res.status(401).json({ message: 'User account is inactive' });
+      }
+
+      if (req.user.status === 'suspended' || req.user.isSuspended === true) {
+        return res.status(403).json({ message: 'User account has been suspended' });
+      }
 
       next();
     } catch (error) {
       console.error(error);
-      res.status(401).json({ message: 'Not authorized' });
+      return res.status(401).json({ message: 'Not authorized' });
     }
   }
 
   if (!token) {
-    res.status(401).json({ message: 'Not authorized, no token' });
+    return res.status(401).json({ message: 'Not authorized, no token' });
   }
 };
 

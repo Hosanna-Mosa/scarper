@@ -2,7 +2,8 @@ const mongoose = require('mongoose');
 
 const envSchema = new mongoose.Schema({
   projectId: {
-    type: String,
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Project',
     required: true,
   },
   envName: {
@@ -21,5 +22,8 @@ const envSchema = new mongoose.Schema({
     required: true, // Encrypted value
   },
 }, { timestamps: true });
+
+// Optimize lookups and upserts, preventing key duplication within a project environment
+envSchema.index({ projectId: 1, key: 1, envName: 1 }, { unique: true });
 
 module.exports = mongoose.model('Env', envSchema);

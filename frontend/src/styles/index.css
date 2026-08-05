@@ -1,0 +1,69 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* Light Mode Design Tokens */
+    --background: 0 0% 100%;
+    --foreground: 240 10% 3.9%;
+    
+    --card: 0 0% 100%;
+    --card-foreground: 240 10% 3.9%;
+    --card-border: 240 5.9% 90%;
+    
+    --primary: 250 89% 65%;
+    --primary-hover: 250 89% 55%;
+    
+    --secondary: 240 4.8% 95.9%;
+    --secondary-hover: 240 4.8% 90%;
+    
+    --accent: 240 4.8% 95.9%;
+    --accent-foreground: 240 10% 3.9%;
+    
+    --muted: 240 4.8% 95.9%;
+    --muted-foreground: 240 3.8% 46.1%;
+
+    /* CRM Status Colors */
+    --color-new: 215 16% 47%;
+    --color-qualified: 199 89% 48%;
+    --color-interested: 142 71% 45%;
+    --color-followup: 25 95% 53%;
+    --color-lost: 350 89% 60%;
+  }
+
+  .dark {
+    /* Dark Mode Design Tokens */
+    --background: 240 10% 3.9%;
+    --foreground: 0 0% 98%;
+    
+    --card: 240 10% 6%;
+    --card-foreground: 0 0% 98%;
+    --card-border: 240 5.9% 15%;
+    
+    --primary: 250 89% 65%;
+    --primary-hover: 250 89% 55%;
+    
+    --secondary: 240 3.7% 15.9%;
+    --secondary-hover: 240 3.7% 20%;
+    
+    --accent: 240 3.7% 15.9%;
+    --accent-foreground: 0 0% 98%;
+    
+    --muted: 240 3.7% 15.9%;
+    --muted-foreground: 240 5% 64.9%;
+
+    /* CRM Status Colors */
+    --color-new: 215 20% 65%;
+    --color-qualified: 199 89% 48%;
+    --color-interested: 142 71% 45%;
+    --color-followup: 25 95% 53%;
+    --color-lost: 350 89% 60%;
+  }
+}
+
+@layer base {
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+  }
+}

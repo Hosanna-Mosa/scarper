@@ -15,6 +15,11 @@ const ScrapedLeadSchema = new mongoose.Schema({
         required: true,
         trim: true
     },
+    dedupeKey: {
+        type: String,
+        index: true,
+        default: null
+    },
     phone: {
         type: String,
         trim: true
@@ -59,7 +64,8 @@ const ScrapedLeadSchema = new mongoose.Schema({
         enum: [
             'NEW', 'QUALIFIED', 'CONTACTED', 'INTERESTED', 'NOT_INTERESTED', 'FOLLOW_UP', 
             'CALL_BACK', 'REJECTED', 'REMIND_ME', 'ALREADY_HAS_WEBSITE',
-            'MEETING_BOOKED', 'PROPOSAL_SENT', 'CLIENT', 'LOST'
+            'MEETING_BOOKED', 'PROPOSAL_SENT', 'CLIENT', 'LOST',
+            'PROCESSED', 'NO_EMAIL', 'NO_EMAIL_LEAD', 'new', 'no_email', 'no_email_lead', 'processed', 'pending', 'processing', 'new_unprocessed'
         ],
         set: function(val) {
             if (!val) return 'NEW';
@@ -78,9 +84,14 @@ const ScrapedLeadSchema = new mongoose.Schema({
                 'MEETING_BOOKED': 'MEETING_BOOKED',
                 'PROPOSAL_SENT': 'PROPOSAL_SENT',
                 'CLIENT': 'CLIENT',
-                'LOST': 'LOST'
+                'LOST': 'LOST',
+                'NO_EMAIL': 'NO_EMAIL_LEAD',
+                'NO_EMAIL_LEAD': 'NO_EMAIL_LEAD',
+                'PROCESSED': 'PROCESSED',
+                'PENDING': 'PENDING',
+                'PROCESSING': 'PROCESSING'
             };
-            return aliasMap[normalized] || normalized;
+            return aliasMap[normalized] || val;
         },
         default: 'NEW'
     },

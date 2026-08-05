@@ -1,7 +1,28 @@
 const googlemapsService = require('../../services/scraper/googlemapsService');
 const ScrapeJob = require('../../models/ScrapeJob');
 const ScrapedLead = require('../../models/ScrapedLead');
+const RawLeadPool = require('../../models/RawLeadPool');
 const apiKeyController = require('./apiKeyController');
+
+const generateDedupeKey = (place) => {
+    const city = (place.city || place.location || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '') || 'nocity';
+    const phone = (place.phone || place.phoneUnformatted || '').replace(/[^0-9]/g, '') || 'nophone';
+    const rating = place.rating ? place.rating.toString().trim() : (place.totalScore ? place.totalScore.toString().trim() : '0');
+    const reviews = (place.reviewsCount !== undefined && place.reviewsCount !== null) ? place.reviewsCount.toString().trim() : '0';
+    
+    let domain = 'nodomain';
+    const rawUrl = place.website || (place.email && place.email.includes('@') ? place.email.split('@')[1] : '');
+    if (rawUrl) {
+        domain = rawUrl
+            .toLowerCase()
+            .replace(/^https?:\/\//i, '')
+            .replace(/^www\./i, '')
+            .split('/')[0]
+            .replace(/[^a-z0-9]/g, '');
+    }
+
+    return `${city}_${phone}_${rating}_${reviews}_${domain}`;
+};
 
 const googlemapsController = {
     probe: async (req, res, next) => {
@@ -93,48 +114,43 @@ const googlemapsController = {
                 console.warn(`[getResults] Scraper job not found on python scraper server: ${err.message}. Relying on local database cached leads.`);
             }
 
-            // If results exist, sync to DB
+            // Sync raw leads into RawLeadPool (Storage Room) for 24/7 Pipeline Worker
             if (result.data && result.data.length > 0) {
-                const leadsToSave = result.data.map(place => ({
+                const leadPipelineQueueWorker = require('../../workers/leadPipelineQueueWorker');
+                const cleanJobId = (req.params.jobId && req.params.jobId.startsWith('PIPE_'))
+                    ? req.params.jobId
+                    : await leadPipelineQueueWorker.generatePipelineId('PIPE');
+
+                const rawLeadsToSave = result.data.map(place => ({
+                    jobId: cleanJobId,
                     source: 'GoogleMaps',
-                    jobId: req.params.jobId,
-                    businessName: place['businessName'] || place['title'],
+                    businessName: place['businessName'] || place['title'] || 'Business',
+                    city: place['city'] || req.body?.city || 'Unknown',
                     phone: place['phone'] || place['phoneUnformatted'] || null,
                     website: place['website'] || null,
                     hasWebsite: place['hasWebsite'] ?? Boolean(place['website'] && place['website'] !== 'N/A'),
+                    email: place['email'] || place['emailAddress'] || place['mail'] || null,
                     address: place['address'] || null,
                     rating: place['rating'] ? place['rating'].toString() : (place['totalScore'] ? place['totalScore'].toString() : null),
-                    category: place['categoryName'] || place['category'] || null,
-                    city: place['city'] || null,
-                    postalCode: place['postalCode'] || null,
-                    totalScore: place['rating'] ? Number(place['rating']) : place['totalScore'],
                     reviewsCount: place['reviewsCount'] || 0,
-                    latitude: place['latitude'] || null,
-                    longitude: place['longitude'] || null,
-                    openingHours: place['openingHours'] || null,
-                    permanentlyClosed: place['permanentlyClosed'] || false,
-                    temporarilyClosed: place['temporarilyClosed'] || false,
-                    sourceUrl: place['gmapsUrl'] || place['url'] || null
+                    categoryName: place['categoryName'] || place['category'] || null,
+                    gmapsUrl: place['gmapsUrl'] || place['url'] || null,
+                    dedupeKey: generateDedupeKey(place),
+                    status: 'pending'
                 }));
 
-                // Duplicate Check
-                const filteredLeads = [];
-                for (const lead of leadsToSave) {
-                    const duplicate = await ScrapedLead.findOne({
-                        businessName: lead.businessName,
-                        $or: [{ phone: lead.phone }, { address: lead.address }]
-                    });
-                    if (!duplicate) filteredLeads.push(lead);
+                const filteredRawLeads = [];
+                for (const lead of rawLeadsToSave) {
+                    const existsInPool = await RawLeadPool.findOne({ dedupeKey: lead.dedupeKey }).lean();
+                    const existsInCrm = await ScrapedLead.findOne({ dedupeKey: lead.dedupeKey }).lean();
+                    if (!existsInPool && !existsInCrm) {
+                        filteredRawLeads.push(lead);
+                    }
                 }
-                
-                if (filteredLeads.length > 0) {
-                    const createdLeads = await ScrapedLead.insertMany(filteredLeads, { ordered: false }).catch(() => []);
-                    try {
-                        const n8nEventPublisher = require('../../services/n8n/n8nEventPublisher');
-                        if (Array.isArray(createdLeads)) {
-                            createdLeads.forEach(l => n8nEventPublisher.publish('lead.created', l));
-                        }
-                    } catch (e) {}
+
+                if (filteredRawLeads.length > 0) {
+                    await RawLeadPool.insertMany(filteredRawLeads, { ordered: false }).catch(() => []);
+                    console.log(`📦 [Storage Room] Deposited ${filteredRawLeads.length} new raw lead(s) via DedupeKey into RawLeadPool (Job ID: ${req.params.jobId})`);
                 }
 
                 await ScrapeJob.findOneAndUpdate(
@@ -161,75 +177,44 @@ const googlemapsController = {
     handleWebhook: async (req, res) => {
         try {
             const { jobId, data } = req.body;
-            console.log(`[Webhook] Syncing ${data.length} leads for job ${jobId}`);
+            console.log(`[Webhook] Received ${data.length} raw leads for job ${jobId}`);
 
             if (data && data.length > 0) {
-                const leadsToSave = data.map(place => ({
+                const leadPipelineQueueWorker = require('../../workers/leadPipelineQueueWorker');
+                const cleanJobId = (jobId && jobId.startsWith('PIPE_'))
+                    ? jobId
+                    : await leadPipelineQueueWorker.generatePipelineId('PIPE');
+
+                const rawLeadsToSave = data.map(place => ({
+                    jobId: cleanJobId,
                     source: 'GoogleMaps',
-                    jobId: jobId,
-                    businessName: place['title'],
-                    phone: place['phoneUnformatted'],
-                    website: place['website'],
-                    hasWebsite: !!place['website'],
-                    address: place['address'],
+                    businessName: place['title'] || place['businessName'] || 'Business',
+                    city: place['city'] || 'Unknown',
+                    phone: place['phoneUnformatted'] || place['phone'] || null,
+                    website: place['website'] || null,
+                    hasWebsite: Boolean(place['website'] && place['website'] !== 'N/A'),
+                    email: place['email'] || place['emailAddress'] || place['mail'] || null,
+                    address: place['address'] || null,
                     rating: place['totalScore'] ? place['totalScore'].toString() : null,
-                    category: place['categoryName'],
-                    city: place['city'],
-                    postalCode: place['postalCode'],
-                    totalScore: place['totalScore'],
-                    reviewsCount: place['reviewsCount'],
-                    latitude: place['latitude'],
-                    longitude: place['longitude'],
-                    openingHours: place['openingHours'],
-                    permanentlyClosed: place['permanentlyClosed'],
-                    temporarilyClosed: place['temporarilyClosed'],
-                    sourceUrl: place['url'],
-                    isImported: true
+                    reviewsCount: place['reviewsCount'] || 0,
+                    categoryName: place['categoryName'] || place['category'] || null,
+                    gmapsUrl: place['url'] || place['gmapsUrl'] || null,
+                    dedupeKey: generateDedupeKey(place),
+                    status: 'pending'
                 }));
 
-                // Optimized Batch Duplicate Check (1 DB roundtrip)
-                const duplicateConditions = leadsToSave.map(lead => {
-                    const conditions = [];
-                    if (lead.phone) conditions.push({ phone: lead.phone });
-                    if (lead.address) conditions.push({ address: lead.address });
-                    if (conditions.length === 0) return null;
-                    return {
-                        businessName: lead.businessName,
-                        $or: conditions
-                    };
-                }).filter(Boolean);
-
-                const existingDuplicates = duplicateConditions.length > 0
-                    ? await ScrapedLead.find({ $or: duplicateConditions }).select('businessName phone address').lean()
-                    : [];
-
-                const duplicateMap = new Set();
-                existingDuplicates.forEach(d => {
-                    if (d.businessName) {
-                        const nameKey = d.businessName.trim().toLowerCase();
-                        if (d.phone) duplicateMap.add(`${nameKey}_p_${d.phone.trim()}`);
-                        if (d.address) duplicateMap.add(`${nameKey}_a_${d.address.trim()}`);
+                const filteredRawLeads = [];
+                for (const lead of rawLeadsToSave) {
+                    const existsInPool = await RawLeadPool.findOne({ dedupeKey: lead.dedupeKey }).lean();
+                    const existsInCrm = await ScrapedLead.findOne({ dedupeKey: lead.dedupeKey }).lean();
+                    if (!existsInPool && !existsInCrm) {
+                        filteredRawLeads.push(lead);
                     }
-                });
+                }
 
-                const filteredLeads = leadsToSave.filter(lead => {
-                    if (!lead.businessName) return true;
-                    const nameKey = lead.businessName.trim().toLowerCase();
-                    const phoneKey = lead.phone ? `${nameKey}_p_${lead.phone.trim()}` : null;
-                    const addressKey = lead.address ? `${nameKey}_a_${lead.address.trim()}` : null;
-                    return !( (phoneKey && duplicateMap.has(phoneKey)) || (addressKey && duplicateMap.has(addressKey)) );
-                });
-
-                if (filteredLeads.length > 0) {
-                    console.log(`[Webhook] Saving ${filteredLeads.length} new leads (Skipped ${leadsToSave.length - filteredLeads.length} duplicates)`);
-                    const createdLeads = await ScrapedLead.insertMany(filteredLeads, { ordered: false }).catch(() => []);
-                    
-                    try {
-                        const n8nEventPublisher = require('../../services/n8n/n8nEventPublisher');
-                        if (Array.isArray(createdLeads)) {
-                            createdLeads.forEach(l => n8nEventPublisher.publish('lead.created', l));
-                        }
-                    } catch (e) {}
+                if (filteredRawLeads.length > 0) {
+                    await RawLeadPool.insertMany(filteredRawLeads, { ordered: false }).catch(() => []);
+                    console.log(`📦 [Storage Room Webhook] Deposited ${filteredRawLeads.length} new raw lead(s) via DedupeKey into RawLeadPool (Job ID: ${jobId})`);
                 }
 
                 await ScrapeJob.findOneAndUpdate(

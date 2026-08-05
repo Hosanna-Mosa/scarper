@@ -2,6 +2,7 @@ require('dotenv').config({ path: require('path').resolve(__dirname, '../.env') }
 const mongoose = require('mongoose');
 
 const ScrapedLead = require('../models/ScrapedLead');
+const RawLeadPool = require('../models/RawLeadPool');
 const WebsiteAudit = require('../models/WebsiteAudit');
 const LeadScore = require('../models/LeadScore');
 const AiEmailDraft = require('../models/AiEmailDraft');
@@ -27,6 +28,9 @@ async function clearAllLeadsData() {
 
         const deletedLeads = await ScrapedLead.deleteMany({});
         console.log(`- Scraped Leads deleted: ${deletedLeads.deletedCount}`);
+
+        const deletedRawPool = await RawLeadPool.deleteMany({});
+        console.log(`- Storage Room Raw Leads & Duplicates deleted: ${deletedRawPool.deletedCount}`);
 
         const deletedAudits = await WebsiteAudit.deleteMany({});
         console.log(`- Website Audit Reports deleted: ${deletedAudits.deletedCount}`);

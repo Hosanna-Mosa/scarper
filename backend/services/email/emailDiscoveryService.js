@@ -360,6 +360,7 @@ class EmailDiscoveryService {
                 };
             } else {
                 lead.emailDiscoveryStatus = 'NOT_FOUND';
+                lead.status = 'NO_EMAIL_LEAD';
                 lead.emailDiscoveryDuration = duration;
                 lead.emailDiscoveryLog.push({
                     url: normalizedBaseUrl,

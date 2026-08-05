@@ -1,6 +1,7 @@
 const ALLOWED_STATUSES = [
     'New', 'Interested', 'Follow-up', 'Not Interested', 'Call Back', 'Rejected', 'Remind Me', 'Already has Website',
-    'NEW', 'QUALIFIED', 'CONTACTED', 'INTERESTED', 'NOT_INTERESTED', 'FOLLOW_UP', 'MEETING_BOOKED', 'PROPOSAL_SENT', 'CLIENT', 'LOST'
+    'NEW', 'QUALIFIED', 'CONTACTED', 'INTERESTED', 'NOT_INTERESTED', 'FOLLOW_UP', 'MEETING_BOOKED', 'PROPOSAL_SENT', 'CLIENT', 'LOST',
+    'NO_EMAIL', 'PROCESSED', 'PENDING', 'PROCESSING', 'no_email', 'processed', 'pending', 'processing', 'new_unprocessed'
 ];
 
 const ALLOWED_TAGS = [

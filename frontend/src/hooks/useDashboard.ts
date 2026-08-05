@@ -9,6 +9,7 @@ export interface DashboardMetrics {
   unimportedLeads?: number;
   storageRoomPending?: number;
   storageRoomProcessing?: number;
+  duplicatesSkipped?: number;
   emailsSent?: number;
   emailsNotSent?: number;
 }
@@ -34,6 +35,20 @@ export interface ScraperJob {
 
 export interface DashboardData {
   metrics: DashboardMetrics;
+  availablePipelines?: string[];
+  selectedPipelineId?: string;
+  modules7Breakdown?: {
+    m1StorageRoomPending: number;
+    m2CrmImported: number;
+    m3EmailDiscovered: number;
+    m4WebsitesAudited: number;
+    m5AiScored: number;
+    m6AiDraftsGenerated: number;
+    m7SmtpQueued: number;
+    m8NoEmailLeads?: number;
+    m7EmailsSent?: number;
+    m10DuplicatesSkipped?: number;
+  };
   statusBreakdown: Record<string, number>;
   categoryBreakdown: Record<string, number>;
   sourceBreakdown: Record<string, number>;
@@ -51,14 +66,15 @@ export const useDashboard = () => {
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [selectedPipelineId, setSelectedPipelineId] = useState<string>('ALL');
 
-  const fetchDashboardData = useCallback(async () => {
+  const fetchDashboardData = useCallback(async (pipelineId?: string) => {
     setLoading(true);
     setError(null);
+    const targetPipeline = pipelineId !== undefined ? pipelineId : selectedPipelineId;
     try {
-      // Query GET /api/dashboard and GET /api/scraper/history/jobs
       const [dashRes, jobsRes]: any = await Promise.all([
-        apiClient.get('/dashboard'),
+        apiClient.get('/dashboard', { params: { pipelineId: targetPipeline } }),
         apiClient.get('/scraper/history/jobs').catch(() => ({ data: [] }))
       ]);
 
@@ -69,6 +85,16 @@ export const useDashboard = () => {
         monthLeads: 0
       };
 
+      const modules7Breakdown = dashRes?.data?.modules7Breakdown || {
+        m1StorageRoomPending: 0,
+        m2CrmImported: 0,
+        m3EmailDiscovered: 0,
+        m4WebsitesAudited: 0,
+        m5AiScored: 0,
+        m6AiDraftsGenerated: 0,
+        m7SmtpQueued: 0
+      };
+
       const statusBreakdown = dashRes?.data?.statusBreakdown || {};
       const categoryBreakdown = dashRes?.data?.categoryBreakdown || {};
       const sourceBreakdown = dashRes?.data?.sourceBreakdown || {};
@@ -77,6 +103,9 @@ export const useDashboard = () => {
 
       setData({
         metrics,
+        availablePipelines: dashRes?.data?.availablePipelines || [],
+        selectedPipelineId: dashRes?.data?.selectedPipelineId || targetPipeline,
+        modules7Breakdown,
         statusBreakdown,
         categoryBreakdown,
         sourceBreakdown,
@@ -95,16 +124,18 @@ export const useDashboard = () => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [selectedPipelineId]);
 
   useEffect(() => {
-    fetchDashboardData();
-  }, [fetchDashboardData]);
+    fetchDashboardData(selectedPipelineId);
+  }, [fetchDashboardData, selectedPipelineId]);
 
   return {
     data,
     loading,
     error,
+    selectedPipelineId,
+    setSelectedPipelineId,
     refresh: fetchDashboardData
   };
 };

@@ -6,25 +6,30 @@ import {
 } from 'lucide-react';
 import useLeadDiscovery, { ScraperJob } from '../../../hooks/useLeadDiscovery';
 import { useToast } from '../../../components/Toast';
+import useDashboard from '../../../hooks/useDashboard';
 
 const LeadDiscoveryDashboard: React.FC = () => {
   const navigate = useNavigate();
   const { toast } = useToast();
   const { fetchHistory, loading, deleteJob } = useLeadDiscovery();
+  const { fetchDashboardData, data: dashboardData } = useDashboard();
   const [historyList, setHistoryList] = useState<ScraperJob[]>([]);
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     try {
-      const data = await fetchHistory();
-      setHistoryList(data);
+      fetchDashboardData();
+      const res = await fetchHistory();
+      if (res) {
+        setHistoryList(res);
+      }
     } catch (err) {
-      toast('Failed to load scraper history logs.', 'error', 'Data Error');
+      toast('Failed to load discovery stats.', 'error', 'Error');
     }
-  };
+  }, [fetchHistory, fetchDashboardData, toast]);
 
   useEffect(() => {
     loadData();
-  }, []);
+  }, [loadData]);
 
   // Compute metrics
   const now = new Date();
@@ -35,8 +40,8 @@ const LeadDiscoveryDashboard: React.FC = () => {
   const runningJobs = historyList.filter(j => j.status === 'started' || j.status === 'running').length;
   const failedJobs = historyList.filter(j => j.status === 'error').length;
   
-  const importedCount = historyList.filter((j: any) => j.status === 'done' || j.status === 'completed').reduce((acc, curr) => acc + (curr.resultCount || 0), 0);
-  const duplicateSkipped = 0;
+  const importedCount = dashboardData?.metrics?.totalLeads ?? 0;
+  const duplicateSkipped = Math.max(0, totalFound - importedCount);
 
   const handleDelete = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();

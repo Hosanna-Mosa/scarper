@@ -26,6 +26,10 @@ app.get('/api/scraper/status/:jobId', scraperController.getStatus);
 app.get('/api/scrape/results/:jobId', scraperController.getResults);
 app.get('/api/scraper/results/:jobId', scraperController.getResults);
 
+// Stop Scrape Job
+app.post('/api/scrape/stop/:jobId', scraperController.stopJob);
+app.post('/api/googlemaps/stop/:jobId', scraperController.stopJob);
+
 // Error Handler
 app.use((err, req, res, next) => {
   console.error('[VPS Scraper Server Error]', err.stack);

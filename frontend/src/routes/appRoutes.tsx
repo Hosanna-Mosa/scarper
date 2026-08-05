@@ -9,6 +9,7 @@ const Login = lazy(() => import('../features/auth/pages/Login'));
 const Dashboard = lazy(() => import('../features/dashboard/pages/Dashboard'));
 const LeadList = lazy(() => import('../features/lead-crm/pages/LeadList'));
 const PhoneLeadsPage = lazy(() => import('../features/lead-crm/pages/PhoneLeadsPage'));
+const PipelineLeadsPage = lazy(() => import('../features/lead-crm/pages/PipelineLeadsPage'));
 const LeadDetails = lazy(() => import('../features/lead-crm/pages/LeadDetails'));
 const WebsiteAudit = lazy(() => import('../features/website-audit/pages/WebsiteAudit'));
 const AiIntelligence = lazy(() => import('../features/ai-intelligence/pages/AiIntelligence'));
@@ -131,6 +132,7 @@ export const appRoutes: RouteObject[] = [
       { path: 'dashboard', element: withSuspense(Dashboard) },
       { path: 'leads', element: withSuspense(LeadList) },
       { path: 'phone-leads', element: withSuspense(PhoneLeadsPage) },
+      { path: 'pipeline-leads', element: withSuspense(PipelineLeadsPage) },
       { path: 'leads/:id', element: withSuspense(LeadDetails) },
       { path: 'leads/:id/ai-score', element: withSuspense(AiIntelligence) },
       { path: 'website-audit', element: withSuspense(WebsiteAudit) },

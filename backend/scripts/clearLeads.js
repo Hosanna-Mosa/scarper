@@ -6,6 +6,7 @@ dotenv.config({ path: path.join(__dirname, '../.env') });
 
 const ScrapeJob = require('../models/ScrapeJob');
 const ScrapedLead = require('../models/ScrapedLead');
+const RawLeadPool = require('../models/RawLeadPool');
 
 const clearData = async () => {
     try {
@@ -13,11 +14,13 @@ const clearData = async () => {
         console.log('Connected to MongoDB...');
 
         const leadCount = await ScrapedLead.countDocuments();
+        const rawCount = await RawLeadPool.countDocuments();
         const jobCount = await ScrapeJob.countDocuments();
 
-        console.log(`Deleting ${leadCount} leads and ${jobCount} jobs...`);
+        console.log(`Deleting ${leadCount} leads, ${rawCount} raw pool leads, and ${jobCount} jobs...`);
 
         await ScrapedLead.deleteMany({});
+        await RawLeadPool.deleteMany({});
         await ScrapeJob.deleteMany({});
 
         console.log('Database cleared successfully (Users and API Keys preserved).');

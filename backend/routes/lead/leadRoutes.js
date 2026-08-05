@@ -5,6 +5,7 @@ const { protect, admin } = require('../../middleware/authMiddleware');
 const router = express.Router();
 
 router.get('/', protect, leadController.getLeads);
+router.get('/module-breakdown-leads', protect, leadController.getModuleBreakdownLeads);
 router.get('/segmentation-stats', protect, leadController.getSegmentationStats);
 router.get('/:id', protect, leadController.getLeadById);
 router.put('/:id', protect, leadController.updateLead);

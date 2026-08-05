@@ -57,6 +57,11 @@ const rawLeadPoolSchema = new mongoose.Schema({
         type: String,
         default: null
     },
+    dedupeKey: {
+        type: String,
+        index: true,
+        default: null
+    },
     status: {
         type: String,
         enum: ['pending', 'processing', 'completed', 'duplicate', 'dead_letter'],

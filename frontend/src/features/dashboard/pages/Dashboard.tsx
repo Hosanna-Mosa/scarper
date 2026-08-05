@@ -2,7 +2,7 @@ import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import { 
   Users, CalendarDays, BarChart, Server, Activity, ArrowUpRight, 
-  RefreshCw, Plus, Globe, Brain, Mail, Database, CheckCircle, AlertTriangle, Send
+  RefreshCw, Plus, Globe, Brain, Mail, Database, CheckCircle, AlertTriangle, Send, Layers
 } from 'lucide-react';
 import { useDashboard } from '../../../hooks/useDashboard';
 import { useToast } from '../../../components/Toast';
@@ -11,7 +11,7 @@ import { AutonomousProspectingWidget } from '../../../components/AutonomousProsp
 const Dashboard: React.FC = () => {
   const navigate = useNavigate();
   const { toast } = useToast();
-  const { data, loading, error, refresh } = useDashboard();
+  const { data, loading, error, refresh, selectedPipelineId, setSelectedPipelineId } = useDashboard();
 
   const handleRefresh = async () => {
     await refresh();
@@ -65,8 +65,10 @@ const Dashboard: React.FC = () => {
     );
   }
 
-  const metrics = data?.metrics || { totalLeads: 0, todayLeads: 0, weekLeads: 0, monthLeads: 0 };
+  const metrics = data?.metrics || { totalLeads: 0, todayLeads: 0, weekLeads: 0, monthLeads: 0, storageRoomPending: 0, storageRoomProcessing: 0, emailsSent: 0, emailsNotSent: 0 };
+  const modules7 = data?.modules7Breakdown || {};
   const recentlyAdded = data?.recentlyAdded || [];
+  const currentPipeline = selectedPipelineId || 'ALL';
   const statusBreakdown = data?.statusBreakdown || {};
   const sourceBreakdown = data?.sourceBreakdown || {};
   const scraperJobs = data?.scraperJobs || [];
@@ -134,7 +136,7 @@ const Dashboard: React.FC = () => {
         <h3 className="text-xs font-bold text-foreground uppercase tracking-wider flex items-center gap-1.5">
           <Activity size={14} className="text-primary" /> 24/7 System Engine Real-Time Status
         </h3>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
           
           {/* Card 1: Total Pending in Storage Room */}
           <div className="bg-card border border-card-border p-4 rounded-xl shadow-sm space-y-1 hover:border-primary/40 transition-all">
@@ -157,28 +159,199 @@ const Dashboard: React.FC = () => {
           </div>
 
           {/* Card 3: Total Emails Sent */}
-          <div className="bg-card border border-card-border p-4 rounded-xl shadow-sm space-y-1 hover:border-primary/40 transition-all">
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=TOTAL_EMAILS_SENT`)}
+            className="bg-card border border-card-border p-4 rounded-xl shadow-sm space-y-1 hover:border-emerald-500/50 transition-all cursor-pointer group"
+          >
             <div className="flex items-center justify-between text-[11px] font-bold text-muted-foreground">
               <span>Total Emails Sent</span>
-              <Send size={14} className="text-emerald-500" />
+              <Send size={14} className="text-emerald-500 group-hover:scale-110 transition-transform" />
             </div>
             <p className="text-2xl font-bold text-emerald-500 tracking-tight">{metrics.emailsSent ?? 0}</p>
-            <p className="text-[10px] text-muted-foreground font-medium">Delivered Outreach Emails</p>
+            <p className="text-[10px] text-emerald-400/80 font-bold group-hover:underline flex items-center gap-1">
+              Delivered Outreach Emails <ArrowUpRight size={10} />
+            </p>
           </div>
 
           {/* Card 4: Total Emails Not Sent */}
           <div 
-            onClick={() => navigate('/phone-leads')}
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=NO_EMAIL_LEADS`)}
             className="bg-card border border-card-border p-4 rounded-xl shadow-sm space-y-1 hover:border-primary/40 transition-all cursor-pointer group"
           >
             <div className="flex items-center justify-between text-[11px] font-bold text-muted-foreground">
               <span>Emails Not Sent</span>
               <Globe size={14} className="text-purple-500 group-hover:scale-110 transition-transform" />
             </div>
-            <p className="text-2xl font-bold text-purple-400 tracking-tight">{metrics.emailsNotSent ?? 0}</p>
+            <p className="text-2xl font-bold text-purple-400 tracking-tight">{modules7?.m8NoEmailLeads ?? metrics.emailsNotSent ?? 0}</p>
             <p className="text-[10px] text-purple-400/80 font-bold group-hover:underline flex items-center gap-1">
               Phone & Web Manual Queue <ArrowUpRight size={10} />
             </p>
+          </div>
+
+          {/* Card 5: Duplicates Skipped */}
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=DUPLICATES`)}
+            className="bg-card border border-card-border p-4 rounded-xl shadow-sm space-y-1 hover:border-rose-500/50 transition-all cursor-pointer group bg-rose-500/5"
+          >
+            <div className="flex items-center justify-between text-[11px] font-bold text-muted-foreground">
+              <span>Duplicates Skipped</span>
+              <Layers size={14} className="text-rose-500 group-hover:scale-110 transition-transform" />
+            </div>
+            <p className="text-2xl font-bold text-rose-400 tracking-tight">{metrics.duplicatesSkipped ?? 0}</p>
+            <p className="text-[10px] text-rose-400/80 font-bold group-hover:underline flex items-center gap-1">
+              Conflicts Avoided <ArrowUpRight size={10} />
+            </p>
+          </div>
+
+        </div>
+      </div>
+
+      {/* 7-MODULE PIPELINE PROGRESS GRID */}
+      <div className="space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-card-border pb-2">
+          <h3 className="text-xs font-bold text-foreground uppercase tracking-wider flex items-center gap-1.5">
+            <Layers size={14} className="text-primary" /> 7-Module Pipeline Real-Time Lead Breakdown
+          </h3>
+
+          {/* PIPELINE SELECTOR & SEARCH BAR */}
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] font-bold text-muted-foreground uppercase">Filter Pipeline:</span>
+            <select
+              value={currentPipeline}
+              onChange={(e) => setSelectedPipelineId && setSelectedPipelineId(e.target.value)}
+              className="bg-card border border-card-border rounded-lg px-2.5 py-1 text-xs text-foreground focus:outline-none focus:border-primary font-mono max-w-[200px]"
+            >
+              <option value="ALL">All Pipelines (Global)</option>
+              {data?.availablePipelines?.map((pId: string) => (
+                <option key={pId} value={pId}>Pipeline: {pId}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-10 gap-2">
+          
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=M1_RAW`)}
+            className="bg-card border border-card-border p-3 rounded-xl shadow-sm space-y-1 hover:border-amber-500/50 hover:scale-[1.02] cursor-pointer transition-all group"
+          >
+            <div className="text-[10px] font-bold text-amber-400 uppercase flex items-center justify-between">
+              <span>M1: Raw Pool</span>
+              <ArrowUpRight size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+            </div>
+            <p className="text-xl font-bold text-foreground">{modules7?.m1StorageRoomPending ?? 0}</p>
+            <p className="text-[9px] text-muted-foreground font-medium">Storage Room</p>
+          </div>
+
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=M2_CRM`)}
+            className="bg-card border border-card-border p-3 rounded-xl shadow-sm space-y-1 hover:border-blue-500/50 hover:scale-[1.02] cursor-pointer transition-all group"
+          >
+            <div className="text-[10px] font-bold text-blue-400 uppercase flex items-center justify-between">
+              <span>M2: CRM</span>
+              <ArrowUpRight size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+            </div>
+            <p className="text-xl font-bold text-foreground">{modules7?.m2CrmImported ?? 0}</p>
+            <p className="text-[9px] text-muted-foreground font-medium">Unique Leads</p>
+          </div>
+
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=M3_EMAILS_FOUND`)}
+            className="bg-card border border-card-border p-3 rounded-xl shadow-sm space-y-1 hover:border-emerald-500/50 hover:scale-[1.02] cursor-pointer transition-all group"
+          >
+            <div className="text-[10px] font-bold text-emerald-400 uppercase flex items-center justify-between">
+              <span>M3: Emails</span>
+              <ArrowUpRight size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+            </div>
+            <p className="text-xl font-bold text-emerald-400">{modules7?.m3EmailDiscovered ?? 0}</p>
+            <p className="text-[9px] text-muted-foreground font-medium">Domain Emails</p>
+          </div>
+
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=M4_WEB_AUDITED`)}
+            className="bg-card border border-card-border p-3 rounded-xl shadow-sm space-y-1 hover:border-cyan-500/50 hover:scale-[1.02] cursor-pointer transition-all group"
+          >
+            <div className="text-[10px] font-bold text-cyan-400 uppercase flex items-center justify-between">
+              <span>M4: Audited</span>
+              <ArrowUpRight size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+            </div>
+            <p className="text-xl font-bold text-foreground">{modules7?.m4WebsitesAudited ?? 0}</p>
+            <p className="text-[9px] text-muted-foreground font-medium">Health Audited</p>
+          </div>
+
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=M5_AI_SCORED`)}
+            className="bg-card border border-card-border p-3 rounded-xl shadow-sm space-y-1 hover:border-violet-500/50 hover:scale-[1.02] cursor-pointer transition-all group"
+          >
+            <div className="text-[10px] font-bold text-violet-400 uppercase flex items-center justify-between">
+              <span>M5: Scored</span>
+              <ArrowUpRight size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+            </div>
+            <p className="text-xl font-bold text-foreground">{modules7?.m5AiScored ?? 0}</p>
+            <p className="text-[9px] text-muted-foreground font-medium">AI Scored</p>
+          </div>
+
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=M6_DRAFTS_BUILT`)}
+            className="bg-card border border-card-border p-3 rounded-xl shadow-sm space-y-1 hover:border-pink-500/50 hover:scale-[1.02] cursor-pointer transition-all group"
+          >
+            <div className="text-[10px] font-bold text-pink-400 uppercase flex items-center justify-between">
+              <span>M6: Drafts</span>
+              <ArrowUpRight size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+            </div>
+            <p className="text-xl font-bold text-foreground">{modules7?.m6AiDraftsGenerated ?? 0}</p>
+            <p className="text-[9px] text-muted-foreground font-medium">Outreach Drafts</p>
+          </div>
+
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=M7_SMTP_QUEUED`)}
+            className="bg-card border border-card-border p-3 rounded-xl shadow-sm space-y-1 hover:border-indigo-500/50 hover:scale-[1.02] cursor-pointer transition-all group"
+          >
+            <div className="text-[10px] font-bold text-indigo-400 uppercase flex items-center justify-between">
+              <span>M7: Queued</span>
+              <ArrowUpRight size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+            </div>
+            <p className="text-xl font-bold text-foreground">{modules7?.m7SmtpQueued ?? 0}</p>
+            <p className="text-[9px] text-muted-foreground font-medium">Multi-SMTP Ready</p>
+          </div>
+
+          {/* 8th Card: No Email Leads */}
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=NO_EMAIL_LEADS`)}
+            className="bg-card border border-card-border p-3 rounded-xl shadow-sm space-y-1 hover:border-purple-500/50 hover:scale-[1.02] cursor-pointer transition-all group bg-purple-500/5"
+          >
+            <div className="text-[10px] font-bold text-purple-400 uppercase flex items-center justify-between">
+              <span>No Email Leads</span>
+              <ArrowUpRight size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+            </div>
+            <p className="text-xl font-bold text-purple-400">{modules7?.m8NoEmailLeads ?? metrics.emailsNotSent ?? 0}</p>
+            <p className="text-[9px] text-purple-400/80 font-medium">Phone & Web Queue</p>
+          </div>
+
+          {/* 9th Card: Emails Sent */}
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=TOTAL_EMAILS_SENT`)}
+            className="bg-card border border-card-border p-3 rounded-xl shadow-sm space-y-1 hover:border-emerald-500/50 hover:scale-[1.02] cursor-pointer transition-all group bg-emerald-500/5"
+          >
+            <div className="text-[10px] font-bold text-emerald-400 uppercase flex items-center justify-between">
+              <span>Emails Sent</span>
+              <ArrowUpRight size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+            </div>
+            <p className="text-xl font-bold text-emerald-400">{modules7?.m7EmailsSent ?? metrics.emailsSent ?? 0}</p>
+            <p className="text-[9px] text-emerald-400/80 font-medium">Delivered Outreach</p>
+          </div>
+
+          {/* 10th Card: Duplicates Skipped */}
+          <div 
+            onClick={() => navigate(`/pipeline-leads?pipelineId=${currentPipeline}&module=DUPLICATES`)}
+            className="bg-card border border-card-border p-3 rounded-xl shadow-sm space-y-1 hover:border-rose-500/50 hover:scale-[1.02] cursor-pointer transition-all group bg-rose-500/5"
+          >
+            <div className="text-[10px] font-bold text-rose-400 uppercase flex items-center justify-between">
+              <span>Duplicates</span>
+              <ArrowUpRight size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+            </div>
+            <p className="text-xl font-bold text-rose-400">{modules7?.m10DuplicatesSkipped ?? metrics.duplicatesSkipped ?? 0}</p>
+            <p className="text-[9px] text-rose-400/80 font-medium">Conflicts Avoided</p>
           </div>
 
         </div>

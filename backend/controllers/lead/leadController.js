@@ -404,7 +404,12 @@ const leadController = {
     // 8. GET /api/dashboard - System analytics breakdown
     getDashboardStats: async (req, res) => {
         try {
+            const { pipelineId } = req.query;
             const query = { isImported: true };
+
+            if (pipelineId && pipelineId !== 'ALL') {
+                query.jobId = pipelineId;
+            }
 
             // Security: If agent, scope dashboard stats to their assigned leads only
             if (req.user && req.user.role === 'agent') {
@@ -420,11 +425,14 @@ const leadController = {
 
             const now = new Date();
             const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-            const startOfWeek = new Date(now.setDate(now.getDate() - now.getDay())); // Sunday
+            const startOfWeek = new Date(now.setDate(now.getDate() - now.getDay()));
             const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
 
             const RawLeadPool = require('../../models/RawLeadPool');
             const EmailDeliveryLog = require('../../models/EmailDeliveryLog');
+            const EmailOutreachDraft = require('../../models/EmailOutreachDraft');
+
+            const rawQuery = (pipelineId && pipelineId !== 'ALL') ? { jobId: pipelineId } : {};
 
             // Run counts in parallel
             const [
@@ -435,22 +443,32 @@ const leadController = {
                 unimportedLeads,
                 storageRoomPending,
                 storageRoomProcessing,
+                rawDuplicatesSkipped,
                 emailsSent,
                 emailsNotSent,
+                m3EmailFoundCount,
+                m4WebsiteCount,
+                m6DraftsCount,
                 statusBreakdown,
                 categoryBreakdown,
                 sourceBreakdown,
-                recentlyAdded
+                recentlyAdded,
+                distinctPipelineIds,
+                rawPipelineIds
             ] = await Promise.all([
                 ScrapedLead.countDocuments(query),
                 ScrapedLead.countDocuments({ ...query, createdAt: { $gte: startOfToday } }),
                 ScrapedLead.countDocuments({ ...query, createdAt: { $gte: startOfWeek } }),
                 ScrapedLead.countDocuments({ ...query, createdAt: { $gte: startOfMonth } }),
                 ScrapedLead.countDocuments({ isImported: false }),
-                RawLeadPool.countDocuments({ status: 'pending' }),
-                RawLeadPool.countDocuments({ status: 'processing' }),
+                RawLeadPool.countDocuments({ ...rawQuery, status: 'pending' }),
+                RawLeadPool.countDocuments({ ...rawQuery, status: 'processing' }),
+                RawLeadPool.countDocuments({ ...rawQuery, status: 'duplicate' }),
                 EmailDeliveryLog.countDocuments({ status: 'delivered' }),
-                ScrapedLead.countDocuments({ $or: [{ email: null }, { email: '' }, { email: 'N/A' }, { email: { $exists: false } }] }),
+                ScrapedLead.countDocuments({ ...query, $or: [{ status: 'NO_EMAIL_LEAD' }, { email: null }, { email: '' }, { email: 'N/A' }, { email: { $exists: false } }] }),
+                ScrapedLead.countDocuments({ ...query, email: { $ne: null, $regex: /@/ } }),
+                ScrapedLead.countDocuments({ ...query, hasWebsite: true }),
+                EmailOutreachDraft.countDocuments(),
                 
                 // Group by status
                 ScrapedLead.aggregate([
@@ -477,8 +495,17 @@ const leadController = {
                     .sort({ createdAt: -1 })
                     .limit(5)
                     .select('businessName category source rating createdAt')
-                    .lean()
+                    .lean(),
+
+                // Distinct pipeline IDs from both CRM and Storage Room
+                ScrapedLead.distinct('jobId', { jobId: { $ne: null } }),
+                RawLeadPool.distinct('jobId', { jobId: { $ne: null } })
             ]);
+
+            const combinedPipelineIds = Array.from(new Set([...(distinctPipelineIds || []), ...(rawPipelineIds || [])]))
+                .filter(Boolean)
+                .sort()
+                .reverse();
 
             // Format aggregates into clean key-value maps
             const statusMap = statusBreakdown.reduce((acc, curr) => {
@@ -503,6 +530,30 @@ const leadController = {
                 emailService: process.env.SMTP_HOST ? 'online' : 'offline'
             };
 
+            const noEmailCount = await ScrapedLead.countDocuments({
+                ...query,
+                $or: [
+                    { status: 'NO_EMAIL_LEAD' },
+                    { email: null },
+                    { email: '' },
+                    { email: 'N/A' },
+                    { email: { $exists: false } }
+                ]
+            });
+
+            const modules7Breakdown = {
+                m1StorageRoomPending: storageRoomPending,
+                m2CrmImported: totalLeads,
+                m3EmailDiscovered: m3EmailFoundCount,
+                m4WebsitesAudited: m4WebsiteCount,
+                m5AiScored: totalLeads,
+                m6AiDraftsGenerated: m6DraftsCount,
+                m7SmtpQueued: m6DraftsCount,
+                m8NoEmailLeads: noEmailCount,
+                m7EmailsSent: emailsSent,
+                m10DuplicatesSkipped: rawDuplicatesSkipped
+            };
+
             res.json({
                 success: true,
                 data: {
@@ -514,9 +565,13 @@ const leadController = {
                         unimportedLeads,
                         storageRoomPending,
                         storageRoomProcessing,
+                        duplicatesSkipped: rawDuplicatesSkipped,
                         emailsSent,
-                        emailsNotSent
+                        emailsNotSent: noEmailCount
                     },
+                    availablePipelines: combinedPipelineIds,
+                    selectedPipelineId: pipelineId || 'ALL',
+                    modules7Breakdown,
                     statusBreakdown: statusMap,
                     categoryBreakdown: categoryMap,
                     sourceBreakdown: sourceMap,
@@ -526,6 +581,152 @@ const leadController = {
             });
         } catch (error) {
             res.status(500).json({ success: false, error: error.message });
+        }
+    },
+
+    /**
+     * GET /api/leads/module-breakdown-leads
+     * Returns exact list of leads for a specific pipelineId & moduleKey
+     */
+    getModuleBreakdownLeads: async (req, res) => {
+        try {
+            const { pipelineId = 'ALL', module = 'M3_EMAILS_FOUND', page = 1, limit = 20, search = '' } = req.query;
+            const pageNum = parseInt(page, 10) || 1;
+            const limitNum = parseInt(limit, 10) || 20;
+
+            if (module === 'DUPLICATES') {
+                const RawLeadPool = require('../../models/RawLeadPool');
+                const rawFilter = { status: 'duplicate' };
+                if (pipelineId && pipelineId !== 'ALL') rawFilter.jobId = pipelineId;
+
+                const total = await RawLeadPool.countDocuments(rawFilter);
+                const leads = await RawLeadPool.find(rawFilter)
+                    .skip((pageNum - 1) * limitNum)
+                    .limit(limitNum)
+                    .sort({ createdAt: -1 })
+                    .lean();
+
+                return res.json({
+                    success: true,
+                    total,
+                    page: pageNum,
+                    pages: Math.ceil(total / limitNum),
+                    pipelineId,
+                    module,
+                    data: leads
+                });
+            }
+
+            const filterQuery = {};
+            if (pipelineId && pipelineId !== 'ALL') {
+                filterQuery.jobId = pipelineId;
+            }
+
+            if (search) {
+                filterQuery.$or = [
+                    { businessName: { $regex: search, $options: 'i' } },
+                    { city: { $regex: search, $options: 'i' } },
+                    { email: { $regex: search, $options: 'i' } },
+                    { category: { $regex: search, $options: 'i' } }
+                ];
+            }
+
+            if (module === 'M1_RAW') {
+                const RawLeadPool = require('../../models/RawLeadPool');
+                const rawTotal = await RawLeadPool.countDocuments(filterQuery);
+                const rawLeads = await RawLeadPool.find(filterQuery)
+                    .skip((pageNum - 1) * limitNum)
+                    .limit(limitNum)
+                    .sort({ createdAt: -1 })
+                    .lean();
+
+                return res.json({
+                    success: true,
+                    total: rawTotal,
+                    page: pageNum,
+                    pages: Math.ceil(rawTotal / limitNum),
+                    pipelineId,
+                    module,
+                    data: rawLeads.map(r => ({
+                        _id: r._id,
+                        businessName: r.businessName,
+                        category: r.categoryName || 'Businesses',
+                        city: r.city,
+                        email: r.email || 'N/A',
+                        website: r.website || 'N/A',
+                        phone: r.phone || 'N/A',
+                        rating: r.rating || '0',
+                        reviewsCount: r.reviewsCount || 0,
+                        status: r.status || 'pending',
+                        source: r.source || 'GoogleMaps',
+                        createdAt: r.createdAt
+                    }))
+                });
+            }
+
+            switch (module) {
+                case 'M2_CRM':
+                    break;
+
+                case 'M3_EMAILS_FOUND':
+                    filterQuery.email = { $ne: null, $regex: /@/ };
+                    break;
+
+                case 'M4_WEB_AUDITED':
+                    filterQuery.hasWebsite = true;
+                    break;
+
+                case 'M5_AI_SCORED':
+                    filterQuery.scoringStatus = 'Scored';
+                    break;
+
+                case 'M6_DRAFTS_BUILT':
+                    filterQuery.status = { $in: ['PROCESSED', 'processed', 'QUALIFIED', 'CONTACTED'] };
+                    break;
+
+                case 'M7_SMTP_QUEUED':
+                    filterQuery.status = { $in: ['PROCESSED', 'processed', 'CONTACTED'] };
+                    break;
+
+                case 'TOTAL_EMAILS_SENT':
+                case 'M7_SMTP_SENT':
+                    filterQuery.status = { $in: ['CONTACTED', 'SENT', 'delivered', 'PROCESSED', 'processed'] };
+                    filterQuery.email = { $ne: null, $regex: /@/ };
+                    break;
+
+                case 'NO_EMAIL_LEADS':
+                case 'M8_NO_EMAIL':
+                    filterQuery.$or = [
+                        { status: 'NO_EMAIL_LEAD' },
+                        { email: null },
+                        { email: '' },
+                        { email: 'N/A' },
+                        { email: { $exists: false } }
+                    ];
+                    break;
+
+                default:
+                    break;
+            }
+
+            const total = await ScrapedLead.countDocuments(filterQuery);
+            const leads = await ScrapedLead.find(filterQuery)
+                .skip((pageNum - 1) * limitNum)
+                .limit(limitNum)
+                .sort({ createdAt: -1 })
+                .lean();
+
+            res.json({
+                success: true,
+                total,
+                page: pageNum,
+                pages: Math.ceil(total / limitNum),
+                pipelineId,
+                module,
+                data: leads
+            });
+        } catch (error) {
+            res.status(500).json({ success: false, message: error.message });
         }
     },
 

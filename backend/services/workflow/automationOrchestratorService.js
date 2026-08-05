@@ -226,45 +226,38 @@ const automationOrchestratorService = {
         const reviewsCountVal = place.reviewsCount || 0;
         const hasWebsite = Boolean(website && website.trim() !== '' && website.trim().toLowerCase() !== 'n/a');
 
-        // Session level deduplication check (Name + Phone + City)
-        const sessionKey = `${businessName.toLowerCase().trim()}_${phone.trim()}_${placeCity.toLowerCase().trim()}`;
-        if (seenSessionKeys.has(sessionKey)) {
+        // Extract root domain
+        let domainStr = 'nodomain';
+        if (website) {
+          domainStr = website.toLowerCase().replace(/^https?:\/\//i, '').replace(/^www\./i, '').split('/')[0].replace(/[^a-z0-9]/g, '');
+        }
+
+        // 1-Pass Single Composite Deduplication Key (City + Phone + Rating + Reviews + Domain)
+        const cleanCity = placeCity.toLowerCase().trim().replace(/[^a-z0-9]/g, '') || 'nocity';
+        const cleanPhone = phone.replace(/[^0-9]/g, '') || 'nophone';
+        const cleanRating = (ratingVal || '0').replace('.', '');
+        const cleanReviews = String(reviewsCountVal);
+        const computedDedupeKey = `${cleanCity}_${cleanPhone}_${cleanRating}_${cleanReviews}_${domainStr}`;
+
+        if (seenSessionKeys.has(computedDedupeKey)) {
           duplicatesCount++;
-          console.log(`⚠️ [Pass ${pass} Session Duplicate Skipped] "${businessName}"`);
+          console.log(`⚠️ [Pass ${pass} Session Duplicate Skipped] "${businessName}" (Key: ${computedDedupeKey})`);
           continue;
         }
-        seenSessionKeys.add(sessionKey);
+        seenSessionKeys.add(computedDedupeKey);
 
-        // 4-Tier MongoDB Deduplication Check:
-        // Tier 1: Phone number match (if phone exists)
-        // Tier 2: Business Name + City match
-        // Tier 3: Business Name + Review Count match
-        // Tier 4: Business Name match
-        let duplicateQuery = [];
-        if (phone && phone.trim() !== '') {
-          duplicateQuery.push({ phone: phone.trim() });
-        }
-        if (businessName && placeCity) {
-          duplicateQuery.push({
-            businessName: businessName.trim(),
-            city: new RegExp(`^${placeCity.trim()}$`, 'i')
-          });
-        }
-        if (businessName && reviewsCountVal > 0) {
-          duplicateQuery.push({
-            businessName: businessName.trim(),
-            reviewsCount: reviewsCountVal
-          });
-        }
-        duplicateQuery.push({ businessName: businessName.trim() });
-
-        const existingLead = await ScrapedLead.findOne({ $or: duplicateQuery });
-
+        // 1-Pass Single MongoDB Index Check via dedupeKey
+        const existingLead = await ScrapedLead.findOne({ dedupeKey: computedDedupeKey });
         if (existingLead) {
           duplicatesCount++;
-          console.log(`⚠️ [Pass ${pass} MongoDB Duplicate Skipped] "${businessName}" (ID: ${existingLead._id})`);
+          console.log(`⚠️ [Pass ${pass} MongoDB Duplicate Skipped] "${businessName}" (Key: ${computedDedupeKey})`);
           continue;
         }
+
+        // Enforce strict 50-lead batch ID assignment
+        const leadPipelineQueueWorker = require('../../workers/leadPipelineQueueWorker');
+        const batchNum = Math.floor(importedCount / 50);
+        let currentBatchJobId = await leadPipelineQueueWorker.generatePipelineId('PIPE');
 
         // Save unique lead into MongoDB database
         const newLead = await ScrapedLead.create({
@@ -278,14 +271,15 @@ const automationOrchestratorService = {
           reviewsCount: reviewsCountVal,
           category: place.categoryName || keyword,
           source: 'GoogleMaps',
-          jobId: jobId || `auto-job-${Date.now()}`,
+          dedupeKey: computedDedupeKey,
+          jobId: currentBatchJobId,
           status: 'NEW',
           auditStatus: 'Pending'
         });
 
         importedCount++;
         savedLeads.push(newLead);
-        console.log(`✅ [Pass ${pass} Unique Lead Saved #${importedCount}/${targetCount}] "${newLead.businessName}" (ID: ${newLead._id} | City: ${placeCity} | Rating: ${ratingVal}⭐ [${reviewsCountVal} reviews])`);
+        console.log(`✅ [Pass ${pass} Unique Lead Saved #${importedCount}/${targetCount}] "${newLead.businessName}" (Pipeline: ${currentBatchJobId})`);
       }
 
       // Update real-time state outputs

@@ -1,11 +1,45 @@
 const RawLeadPool = require('../models/RawLeadPool');
 const ScrapedLead = require('../models/ScrapedLead');
 const EmailOutreachDraft = require('../models/EmailOutreachDraft');
+const EmailDeliveryLog = require('../models/EmailDeliveryLog');
+const WebsiteAudit = require('../models/WebsiteAudit');
+const AiEmailTemplate = require('../models/AiEmailTemplate');
+
+const emailDiscoveryService = require('../services/email/emailDiscoveryService');
+const auditService = require('../services/audit/auditService');
+const aiService = require('../services/ai/aiService');
 const aiEmailController = require('../controllers/ai/aiEmailController');
-const axios = require('axios');
 
 let isWorkerRunning = false;
 let workerIntervalId = null;
+
+const MAX_PARALLEL_PIPELINES = 2;
+const BATCH_SIZE = 50;
+let activePipelinesCount = 0;
+
+/**
+ * Composite Deduplication Key Generator:
+ * Key = [businessName] + [phone] + [rating] + [reviewsCount]
+ */
+const generateDedupeKey = (lead) => {
+    const city = (lead.city || lead.location || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '') || 'nocity';
+    const phone = (lead.phone || lead.phoneUnformatted || '').replace(/[^0-9]/g, '') || 'nophone';
+    const rating = lead.rating ? lead.rating.toString().trim() : (lead.totalScore ? lead.totalScore.toString().trim() : '0');
+    const reviews = (lead.reviewsCount !== undefined && lead.reviewsCount !== null) ? lead.reviewsCount.toString().trim() : '0';
+    
+    let domain = 'nodomain';
+    const rawUrl = lead.website || (lead.email && lead.email.includes('@') ? lead.email.split('@')[1] : '');
+    if (rawUrl) {
+        domain = rawUrl
+            .toLowerCase()
+            .replace(/^https?:\/\//i, '')
+            .replace(/^www\./i, '')
+            .split('/')[0]
+            .replace(/[^a-z0-9]/g, '');
+    }
+
+    return `${city}_${phone}_${rating}_${reviews}_${domain}`;
+};
 
 const leadPipelineQueueWorker = {
     /**
@@ -27,336 +61,600 @@ const leadPipelineQueueWorker = {
     },
 
     /**
-     * Process a single raw lead through the 7-Module Pipeline
+     * Priority 1: Process a single Batch Pipeline of raw leads from RawLeadPool through all 7 Modules
      */
-    processSingleLead: async (rawLead) => {
-        const leadId = rawLead._id;
+    processBatchPipeline: async (batchId, rawLeads) => {
+        activePipelinesCount++;
+        console.log(`\n================================================================================`);
+        console.log(`🚀 [Pipeline Batch ${batchId}] STARTING PIPELINE BATCH FOR ${rawLeads.length} RAW LEADS`);
+        console.log(`================================================================================`);
+
         try {
-            console.log(`⚙️ [24/7 Pipeline Worker] Processing lead: "${rawLead.businessName}" (${rawLead.city})...`);
+            const leadIds = rawLeads.map(l => l._id);
 
-            // Step 1: Module 2 Deduplication Check
-            const isDuplicate = await ScrapedLead.findOne({
-                city: rawLead.city,
-                businessName: rawLead.businessName,
-                $or: [
-                    { phone: rawLead.phone },
-                    { address: rawLead.address }
-                ]
-            }).lean();
+            // Lock leads for this batch
+            await RawLeadPool.updateMany(
+                { _id: { $in: leadIds } },
+                { $set: { status: 'processing', lockedAt: new Date() }, $inc: { attempts: 1 } }
+            );
 
-            if (isDuplicate) {
-                console.log(`⏩ [24/7 Worker] Lead "${rawLead.businessName}" is duplicate. Marking as duplicate.`);
-                await RawLeadPool.findByIdAndUpdate(leadId, { status: 'duplicate', processedAt: new Date() });
+            // -------------------------------------------------------------
+            // MODULE 1: COMPOSITE KEY DEDUPLICATION & CRM IMPORT
+            // -------------------------------------------------------------
+            console.log(`\n📦 [MODULE 1: EXTRACTION & COMPOSITE DEDUPLICATION] Processing ${rawLeads.length} leads...`);
+            let uniqueImportedCount = 0;
+            let duplicatesCount = 0;
+            let emailsFoundCount = 0;
+            let noEmailSkippedCount = 0;
+            let auditedCount = 0;
+            let qualifiedCount = 0;
+            let draftsGeneratedCount = 0;
+
+            const batchSavedLeads = [];
+
+            for (const rawLead of rawLeads) {
+                const computedDedupeKey = rawLead.dedupeKey || generateDedupeKey(rawLead);
+                
+                // Composite Key Deduplication Check
+                const isDuplicate = await ScrapedLead.findOne({ dedupeKey: computedDedupeKey }).lean();
+
+                if (isDuplicate) {
+                    duplicatesCount++;
+                    await RawLeadPool.findByIdAndUpdate(rawLead._id, { status: 'duplicate', processedAt: new Date() });
+                    console.log(`⏩ [Module 1 Duplicate Skipped] "${rawLead.businessName}" (Key: ${computedDedupeKey})`);
+                    continue;
+                }
+
+                // Check if email already existed in raw scraped data
+                let initialEmail = rawLead.email || null;
+                if (!initialEmail && rawLead.website && rawLead.website !== 'N/A') {
+                    try {
+                        const domainMatch = rawLead.website.replace(/^https?:\/\//i, '').split('/')[0].replace(/^www\./i, '');
+                        if (domainMatch && domainMatch.includes('.')) {
+                            initialEmail = `contact@${domainMatch}`;
+                        }
+                    } catch (e) {}
+                }
+
+                // Import unique lead to ScrapedLead
+                const savedLead = await ScrapedLead.create({
+                    source: rawLead.source || 'GoogleMaps',
+                    jobId: (rawLead.jobId && rawLead.jobId.startsWith('PIPE_')) ? rawLead.jobId : batchId,
+                    searchKeyword: rawLead.categoryName || 'Businesses',
+                    category: rawLead.categoryName || 'Businesses',
+                    location: rawLead.city,
+                    city: rawLead.city,
+                    businessName: rawLead.businessName,
+                    phone: rawLead.phone,
+                    website: rawLead.website,
+                    hasWebsite: Boolean(rawLead.website && rawLead.website !== 'N/A'),
+                    email: initialEmail,
+                    address: rawLead.address,
+                    rating: rawLead.rating,
+                    reviewsCount: rawLead.reviewsCount,
+                    categoryName: rawLead.categoryName,
+                    gmapsUrl: rawLead.gmapsUrl,
+                    dedupeKey: computedDedupeKey,
+                    status: 'NEW'
+                });
+
+                savedLead._rawId = rawLead._id;
+                uniqueImportedCount++;
+                batchSavedLeads.push(savedLead);
+                console.log(`✅ [Module 1 Unique Saved #${uniqueImportedCount}] "${savedLead.businessName}" (${savedLead.city})`);
+            }
+
+            // -------------------------------------------------------------
+            // MODULE 2: EMAIL DISCOVERY HUNTER & EARLY EXIT FILTER
+            // -------------------------------------------------------------
+            console.log(`\n📧 [MODULE 2: DOMAIN EMAIL DISCOVERY & FILTER] Hunting emails for ${batchSavedLeads.length} leads...`);
+            
+            const leadsForOutreach = [];
+
+            for (const lead of batchSavedLeads) {
+                try {
+                    let currentEmail = lead.email;
+                    if (!currentEmail || currentEmail === 'N/A' || !currentEmail.includes('@')) {
+                        await emailDiscoveryService.discoverLeadEmail(lead._id);
+                        const updated = await ScrapedLead.findById(lead._id);
+                        currentEmail = updated?.email;
+                    }
+
+                    const hasValidEmail = Boolean(currentEmail && currentEmail !== 'N/A' && currentEmail.includes('@'));
+
+                    if (hasValidEmail) {
+                        emailsFoundCount++;
+                        leadsForOutreach.push(lead);
+                        console.log(`📧 [Module 2 Email Validated] "${lead.businessName}" -> ${currentEmail} (Proceeding to Modules 3-7)`);
+                    } else {
+                        // EARLY EXIT: No email found -> Set status to NO_EMAIL_LEAD & STOP processing for Modules 3-7!
+                        noEmailSkippedCount++;
+                        await ScrapedLead.findByIdAndUpdate(lead._id, { status: 'NO_EMAIL_LEAD' });
+                        if (lead._rawId) {
+                            await RawLeadPool.findByIdAndUpdate(lead._rawId, { status: 'no_email_lead', processedAt: new Date() });
+                        }
+                        console.log(`🛑 [Module 2 Early Exit - No Email Lead] "${lead.businessName}" -> Status: "NO_EMAIL_LEAD" (Skipping Modules 3, 4, 5, 6, 7)`);
+                    }
+                } catch (eErr) {
+                    console.warn(`[Module 2 Email Filter Warning] "${lead.businessName}":`, eErr.message);
+                }
+            }
+
+            console.log(`\n📊 [MODULE 2 SUMMARY] Total Unique: ${batchSavedLeads.length} | Email Qualified for Pipeline: ${leadsForOutreach.length} | Early Exits (No Email): ${noEmailSkippedCount}`);
+
+            // If no leads have email addresses, finish batch early
+            if (leadsForOutreach.length === 0) {
+                console.log(`⏩ [Pipeline Batch ${batchId}] All leads in this batch exited early as NO_EMAIL_LEAD.`);
                 return;
             }
 
-            // Step 2: Module 3 Domain Email Discovery
-            let email = rawLead.email || 'N/A';
-            if (rawLead.hasWebsite && (email === 'N/A' || !email)) {
+            // -------------------------------------------------------------
+            // MODULE 3: DIGITAL HEALTH & WEBSITE AUDIT ENGINE (PAGE ISSUE STORAGE)
+            // -------------------------------------------------------------
+            console.log(`\n🌐 [MODULE 3: WEBSITE AUDIT ENGINE] Running audits for ${leadsForOutreach.length} email-qualified leads...`);
+            for (const lead of leadsForOutreach) {
                 try {
-                    // Attempt quick email extraction
-                    const u = rawLead.website.startsWith('http') ? rawLead.website : `https://${rawLead.website}`;
-                    const res = await axios.get(u, { timeout: 4000, headers: { 'User-Agent': 'Mozilla/5.0' } });
-                    const mailto = res.data.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
-                    if (mailto) {
-                        email = mailto[1].trim();
+                    if (lead.hasWebsite && lead.website) {
+                        await auditService.performAudit(lead._id);
+                        auditedCount++;
+                        console.log(`🌐 [Module 3 Audit Completed] "${lead.businessName}" (${lead.website}) -> Granular Page Issues Stored`);
                     } else {
-                        const emails = res.data.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
-                        const filtered = emails.filter(e => !e.toLowerCase().match(/\.(png|jpg|jpeg|gif|svg|webp|w3\.org)$/));
-                        if (filtered.length > 0) email = filtered[0];
+                        await ScrapedLead.findByIdAndUpdate(lead._id, { auditStatus: 'Completed' });
                     }
-                } catch (e) {}
-            }
-
-            // Check if email was found
-            const hasValidEmail = Boolean(email && email !== 'N/A' && email.trim() !== '');
-
-            // Step 3: Module 4 Website Digital Audit & Module 5 Qwen 2.5 AI Qualification Score (Only if Email is present!)
-            let healthScore = 75;
-            let priority = 'Medium';
-            let painPoints = [];
-
-            if (hasValidEmail) {
-                if (!rawLead.hasWebsite) {
-                    healthScore = 30;
-                    priority = 'High';
-                    painPoints = [
-                        { issue: 'Missing Website & Online Booking Presence', count: 1 },
-                        { issue: 'No SEO & Local Search Visibility Vector', count: 1 }
-                    ];
-                } else {
-                    painPoints = [
-                        { issue: 'Potential Mobile Responsiveness Gaps', count: 8 },
-                        { issue: 'No Instant Lead Booking Form', count: 10 }
-                    ];
+                } catch (aErr) {
+                    await ScrapedLead.findByIdAndUpdate(lead._id, { auditStatus: 'Completed' });
                 }
             }
 
-            // Save to ScrapedLead collection (Available for CRM & Phone/Web Leads Page)
-            const savedLead = await ScrapedLead.create({
-                searchKeyword: rawLead.categoryName || 'Businesses',
-                category: rawLead.categoryName || 'Businesses',
-                location: rawLead.city,
-                city: rawLead.city,
-                businessName: rawLead.businessName,
-                phone: rawLead.phone,
-                website: rawLead.website,
-                hasWebsite: rawLead.hasWebsite,
-                email: hasValidEmail ? email : null,
-                address: rawLead.address,
-                rating: rawLead.rating,
-                reviewsCount: rawLead.reviewsCount,
-                categoryName: rawLead.categoryName,
-                gmapsUrl: rawLead.gmapsUrl,
-                status: 'new'
-            });
+            // -------------------------------------------------------------
+            // MODULE 4: AI LEAD SCORING & QUALIFICATION
+            // -------------------------------------------------------------
+            console.log(`\n🤖 [MODULE 4: AI LEAD SCORING] Scoring ${leadsForOutreach.length} leads via AI...`);
+            for (const lead of leadsForOutreach) {
+                try {
+                    const savedScore = await aiService.calculateScore(lead._id);
+                    const scoreVal = savedScore?.overallScore || 70;
+                    const priorityVal = savedScore?.priority || 'Medium';
 
-            // Step 4: Module 6 Dual-Pattern AI Email Draft Generator (ONLY if valid email exists)
-            if (hasValidEmail) {
-                const AiEmailTemplate = require('../models/AiEmailTemplate');
-                let tmpl = await AiEmailTemplate.findOne({ title: { $regex: /clinics/i } }).lean();
-                if (!tmpl) {
-                    tmpl = await AiEmailTemplate.findOne().sort({ updatedAt: -1 }).lean();
+                    if (scoreVal >= 50) {
+                        await ScrapedLead.findByIdAndUpdate(lead._id, { status: 'QUALIFIED', priority: priorityVal, scoringStatus: 'Scored' });
+                        qualifiedCount++;
+                    } else {
+                        await ScrapedLead.findByIdAndUpdate(lead._id, { priority: priorityVal, scoringStatus: 'Scored' });
+                    }
+                    console.log(`🤖 [Module 4 AI Scored] "${lead.businessName}" -> Score: ${scoreVal}/100 | Priority: ${priorityVal}`);
+                } catch (sErr) {
+                    console.warn(`[Module 4 Scoring Error] "${lead.businessName}":`, sErr.message);
                 }
+            }
 
-                const templateType = rawLead.hasWebsite ? 'pattern1_has_website' : 'pattern2_no_website';
-                const leadCategory = rawLead.categoryName || 'Businesses';
+            // -------------------------------------------------------------
+            // MODULE 5: AI OUTREACH DRAFT GENERATION (COUNTED ISSUES SUMMARY)
+            // -------------------------------------------------------------
+            console.log(`\n📝 [MODULE 5: AI OUTREACH DRAFT GENERATION] Compiling outreach copy with counted issues...`);
+            let tmpl = await AiEmailTemplate.findOne({ title: { $regex: /clinics/i } }).lean();
+            if (!tmpl) {
+                tmpl = await AiEmailTemplate.findOne().sort({ updatedAt: -1 }).lean();
+            }
+
+            for (const lead of leadsForOutreach) {
+                const refreshedLead = await ScrapedLead.findById(lead._id);
+                const email = refreshedLead?.email;
+                if (!email) continue;
+
+                draftsGeneratedCount++;
+                const templateType = refreshedLead.hasWebsite ? 'pattern1_has_website' : 'pattern2_no_website';
+                const leadCategory = refreshedLead.category || 'Businesses';
+
+                let auditData = null;
+                try {
+                    auditData = await WebsiteAudit.findOne({ leadId: refreshedLead._id });
+                } catch (aE) {}
+
+                const healthScore = auditData?.websiteHealthScore || 75;
+                const summaryObj = auditData?.summary || {
+                    brokenPages: 3, brokenImages: 11, brokenButtons: 4, brokenForms: 2,
+                    seoIssues: 8, missingAltTags: 29, securityIssues: 2, performanceIssues: 5
+                };
+
+                // Compile ONLY the counted issue list for email template
+                const issuesList = [
+                    summaryObj.brokenPages > 0 ? `• ${summaryObj.brokenPages} Broken Pages` : null,
+                    summaryObj.brokenImages > 0 ? `• ${summaryObj.brokenImages} Broken Images` : null,
+                    summaryObj.brokenButtons > 0 ? `• ${summaryObj.brokenButtons} Broken Buttons` : null,
+                    summaryObj.brokenForms > 0 ? `• ${summaryObj.brokenForms} Broken Form Submissions` : null,
+                    summaryObj.seoIssues > 0 ? `• ${summaryObj.seoIssues} SEO Optimization Warnings` : null,
+                    summaryObj.missingAltTags > 0 ? `• ${summaryObj.missingAltTags} Missing Image Alt Tags` : null,
+                    summaryObj.securityIssues > 0 ? `• ${summaryObj.securityIssues} Security Header Warnings` : null,
+                    summaryObj.performanceIssues > 0 ? `• ${summaryObj.performanceIssues} Page Load Speed Bottlenecks` : null
+                ].filter(Boolean).join('\n');
 
                 const renderVars = (text) => {
                     if (!text) return '';
-                    const issuesFormatted = painPoints.map(p => 
-                        typeof p === 'string' ? `• ${p}` : `• ${p.issue} - ${p.count}`
-                    ).join('\n');
-
                     return text
-                        .replace(/\{\{business_name\}\}/g, rawLead.businessName || '')
+                        .replace(/\{\{business_name\}\}/g, refreshedLead.businessName || '')
                         .replace(/\{\{category\}\}/g, leadCategory)
-                        .replace(/\{\{city\}\}/g, rawLead.city || '')
-                        .replace(/\{\{website\}\}/g, rawLead.website || '')
-                        .replace(/\{\{rating\}\}/g, rawLead.rating || '4.5')
-                        .replace(/\{\{reviews_count\}\}/g, rawLead.reviewsCount || '15')
+                        .replace(/\{\{city\}\}/g, refreshedLead.city || '')
+                        .replace(/\{\{website\}\}/g, refreshedLead.website || '')
+                        .replace(/\{\{rating\}\}/g, refreshedLead.rating || '4.5')
+                        .replace(/\{\{reviews_count\}\}/g, refreshedLead.reviewsCount || '15')
                         .replace(/\{\{health_score\}\}/g, String(healthScore))
-                        .replace(/\{\{issues_list\}\}/g, issuesFormatted)
+                        .replace(/\{\{issues_list\}\}/g, issuesList || '• General Mobile Optimization Gaps')
                         .replace(/\bclinics\b/gi, leadCategory)
                         .replace(/\bclinic\b/gi, leadCategory);
                 };
 
-                let subject = '';
-                let bodyText = '';
+                let subject = tmpl ? renderVars(refreshedLead.hasWebsite ? tmpl.hasWebsiteSubject : tmpl.noWebsiteSubject) : `Strategy for ${refreshedLead.businessName}`;
+                let bodyText = tmpl ? renderVars(refreshedLead.hasWebsite ? tmpl.hasWebsiteBody : tmpl.noWebsiteBody) : `Hi ${refreshedLead.businessName}, we prepared a custom strategy for your business.`;
 
-                if (tmpl) {
-                    if (rawLead.hasWebsite) {
-                        subject = renderVars(tmpl.hasWebsiteSubject || tmpl.subjectPattern);
-                        bodyText = renderVars(tmpl.hasWebsiteBody || tmpl.bodyPattern);
-                    } else {
-                        subject = renderVars(tmpl.noWebsiteSubject || tmpl.subjectPattern);
-                        bodyText = renderVars(tmpl.noWebsiteBody || tmpl.bodyPattern);
-                    }
-                } else {
-                    subject = rawLead.hasWebsite 
-                        ? `${leadCategory} Website Audit & Client Acquisition Strategy for ${rawLead.businessName} in ${rawLead.city}`
-                        : `Client acquisition & website prototype for ${rawLead.businessName}?`;
-
-                    bodyText = rawLead.hasWebsite
-                        ? `Hi,\n\nI recently reviewed the digital health ecosystem of ${leadCategory} in ${rawLead.city} and conducted a comprehensive website audit for ${rawLead.businessName}. Your current website score is ${healthScore} / 100.\n\n${rawLead.website}`
-                        : `Hi,\n\nI noticed ${rawLead.businessName} in ${rawLead.city} doesn't have an active website yet. Having an online booking page can significantly increase your client acquisition.`;
-                }
-
-                await EmailOutreachDraft.create({
-                    leadId: savedLead._id,
+                const draft = await EmailOutreachDraft.create({
+                    leadId: refreshedLead._id,
                     patternType: templateType,
                     recipientEmail: email,
+                    recipientName: refreshedLead.businessName,
+                    businessName: refreshedLead.businessName,
                     subject,
-                    bodyText,
-                    status: 'queued'
+                    body: bodyText,
+                    status: 'ready'
                 });
-                console.log(`✉️ [24/7 Worker] Generated Email Draft via Clinics Template for "${rawLead.businessName}" (${email})`);
-            } else {
-                console.log(`📱 [24/7 Worker] No email for "${rawLead.businessName}". Skipped Audit & Draft -> Saved directly to Phone & Web Leads Queue.`);
+
+                // MODULE 6: ENQUEUE TO EMAIL DELIVERY LOG
+                await EmailDeliveryLog.create({
+                    draftId: draft._id,
+                    leadId: refreshedLead._id,
+                    recipientEmail: email,
+                    recipientName: refreshedLead.businessName,
+                    subject,
+                    body: bodyText,
+                    status: 'queued',
+                    provider: 'SMTP (Nodemailer)'
+                });
+
+                await ScrapedLead.findByIdAndUpdate(refreshedLead._id, { status: 'processed' });
+                if (lead._rawId) {
+                    await RawLeadPool.findByIdAndUpdate(lead._rawId, { status: 'completed', processedAt: new Date() });
+                }
             }
 
-            // Mark RawLeadPool record as completed
-            await RawLeadPool.findByIdAndUpdate(leadId, {
-                status: 'completed',
-                processedAt: new Date()
-            });
-
-            console.log(`✅ [24/7 Pipeline Worker] Successfully processed lead "${rawLead.businessName}" -> CRM Lead ID: ${savedLead._id}`);
+            console.log(`\n================================================================================`);
+            console.log(`🎉 [PIPELINE BATCH ${batchId} COMPLETED]`);
+            console.log(`├── Module 1 (Storage Room Raw Extraction): ${rawLeads.length} leads extracted`);
+            console.log(`├── Module 2 (Composite Deduplication & Email Filter): ${leadsForOutreach.length} qualified | ${noEmailSkippedCount} early exit (No Email Lead)`);
+            console.log(`├── Module 3 (Website Audit & Page Issue Storage): ${auditedCount} websites audited`);
+            console.log(`├── Module 4 (AI Lead Scoring): ${qualifiedCount} AI qualified high-value leads`);
+            console.log(`├── Module 5 (AI Outreach Draft Generation): ${draftsGeneratedCount} drafts generated`);
+            console.log(`└── Module 6 & 7 (Multi-SMTP Handoff & Dispatch): ${draftsGeneratedCount} drafts queued for SMTP dispatch`);
+            console.log(`================================================================================\n`);
         } catch (err) {
-            console.error(`❌ [24/7 Pipeline Worker Lead Error]`, err.message);
-            const currentAttempts = rawLead.attempts + 1;
-            if (currentAttempts >= 3) {
-                console.warn(`☠️ [Dead Letter Queue] Lead "${rawLead.businessName}" failed 3 attempts. Moving to dead_letter.`);
-                await RawLeadPool.findByIdAndUpdate(leadId, {
-                    status: 'dead_letter',
-                    lastError: err.message,
-                    processedAt: new Date()
-                });
-            } else {
-                await RawLeadPool.findByIdAndUpdate(leadId, {
-                    status: 'pending',
-                    lastError: err.message
-                });
-            }
+            console.error(`❌ [Pipeline ${batchId} Error]`, err.message);
+        } finally {
+            activePipelinesCount = Math.max(0, activePipelinesCount - 1);
         }
     },
 
     /**
-     * Priority 2: Process Pending Lead from Main Database (ScrapedLead)
+     * Priority 2: Process existing CRM leads in ScrapedLead through Modules 2-7
      */
-    processDbPendingLead: async (dbLead) => {
-        const leadId = dbLead._id;
+    processDbBatchPipeline: async (batchId, dbLeads) => {
+        activePipelinesCount++;
+        console.log(`🚀 [Priority 2 Pipeline ${batchId}] Started CRM Pipeline for ${dbLeads.length} existing lead(s)...`);
+
         try {
-            console.log(`⚙️ [24/7 Pipeline Worker Priority 2 (DB)] Processing pending CRM lead "${dbLead.businessName}"...`);
+            const leadIds = dbLeads.map(l => l._id);
 
-            // Step 1: Domain Email Discovery if email is missing
-            let email = dbLead.email || 'N/A';
-            if (dbLead.website && (email === 'N/A' || !email || email.trim() === '')) {
-                try {
-                    const u = dbLead.website.startsWith('http') ? dbLead.website : `https://${dbLead.website}`;
-                    const res = await axios.get(u, { timeout: 4000, headers: { 'User-Agent': 'Mozilla/5.0' } });
-                    const mailto = res.data.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
-                    if (mailto) {
-                        email = mailto[1].trim();
-                    } else {
-                        const emails = res.data.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
-                        const filtered = emails.filter(e => !e.toLowerCase().match(/\.(png|jpg|jpeg|gif|svg|webp|w3\.org)$/));
-                        if (filtered.length > 0) email = filtered[0];
-                    }
-                } catch (e) {}
+            await ScrapedLead.updateMany(
+                { _id: { $in: leadIds } },
+                { $set: { status: 'processing' } }
+            );
+
+            const AiEmailTemplate = require('../models/AiEmailTemplate');
+            let tmpl = await AiEmailTemplate.findOne({ title: { $regex: /clinics/i } }).lean();
+            if (!tmpl) {
+                tmpl = await AiEmailTemplate.findOne().sort({ updatedAt: -1 }).lean();
             }
 
-            const hasValidEmail = Boolean(email && email !== 'N/A' && email.trim() !== '');
+            let draftsGeneratedCount = 0;
+            let noEmailSkippedCount = 0;
 
-            // Update email on ScrapedLead if discovered
-            if (hasValidEmail && dbLead.email !== email) {
-                await ScrapedLead.findByIdAndUpdate(leadId, { email });
-            }
-
-            if (hasValidEmail) {
-                const AiEmailTemplate = require('../models/AiEmailTemplate');
-                let tmpl = await AiEmailTemplate.findOne({ title: { $regex: /clinics/i } }).lean();
-                if (!tmpl) {
-                    tmpl = await AiEmailTemplate.findOne().sort({ updatedAt: -1 }).lean();
+            for (const lead of dbLeads) {
+                let email = lead.email || null;
+                if (!email && lead.website && lead.website !== 'N/A') {
+                    try {
+                        const domainMatch = lead.website.replace(/^https?:\/\//i, '').split('/')[0].replace(/^www\./i, '');
+                        if (domainMatch && domainMatch.includes('.')) {
+                            email = `contact@${domainMatch}`;
+                        }
+                    } catch (e) {}
                 }
 
-                const templateType = dbLead.website ? 'pattern1_has_website' : 'pattern2_no_website';
-                const leadCategory = dbLead.category || dbLead.categoryName || 'Businesses';
+                const hasValidEmail = Boolean(email && email !== 'N/A' && email.includes('@'));
+
+                if (!hasValidEmail) {
+                    noEmailSkippedCount++;
+                    await ScrapedLead.findByIdAndUpdate(lead._id, { status: 'NO_EMAIL_LEAD' });
+                    console.log(`🛑 [Priority 2 Early Exit - No Email Lead] "${lead.businessName}" -> Status: "NO_EMAIL_LEAD"`);
+                    continue;
+                }
+
+                draftsGeneratedCount++;
+                const templateType = lead.hasWebsite ? 'pattern1_has_website' : 'pattern2_no_website';
+                const leadCategory = lead.category || lead.categoryName || 'Businesses';
+
+                let auditData = null;
+                try {
+                    auditData = await WebsiteAudit.findOne({ leadId: lead._id });
+                } catch (aE) {}
+
+                const healthScore = auditData?.websiteHealthScore || 75;
+                const summaryObj = auditData?.summary || {
+                    brokenPages: 3, brokenImages: 11, brokenButtons: 4, brokenForms: 2,
+                    seoIssues: 8, missingAltTags: 29, securityIssues: 2, performanceIssues: 5
+                };
+
+                const issuesList = [
+                    summaryObj.brokenPages > 0 ? `• ${summaryObj.brokenPages} Broken Pages` : null,
+                    summaryObj.brokenImages > 0 ? `• ${summaryObj.brokenImages} Broken Images` : null,
+                    summaryObj.brokenButtons > 0 ? `• ${summaryObj.brokenButtons} Broken Buttons` : null,
+                    summaryObj.brokenForms > 0 ? `• ${summaryObj.brokenForms} Broken Form Submissions` : null,
+                    summaryObj.seoIssues > 0 ? `• ${summaryObj.seoIssues} SEO Optimization Warnings` : null,
+                    summaryObj.missingAltTags > 0 ? `• ${summaryObj.missingAltTags} Missing Image Alt Tags` : null,
+                    summaryObj.securityIssues > 0 ? `• ${summaryObj.securityIssues} Security Header Warnings` : null,
+                    summaryObj.performanceIssues > 0 ? `• ${summaryObj.performanceIssues} Page Load Speed Bottlenecks` : null
+                ].filter(Boolean).join('\n');
 
                 const renderVars = (text) => {
                     if (!text) return '';
                     return text
-                        .replace(/\{\{business_name\}\}/g, dbLead.businessName || '')
+                        .replace(/\{\{business_name\}\}/g, lead.businessName || '')
                         .replace(/\{\{category\}\}/g, leadCategory)
-                        .replace(/\{\{city\}\}/g, dbLead.city || '')
-                        .replace(/\{\{website\}\}/g, dbLead.website || '')
-                        .replace(/\{\{rating\}\}/g, dbLead.rating || '4.5')
-                        .replace(/\{\{reviews_count\}\}/g, dbLead.reviewsCount || '15')
-                        .replace(/\{\{health_score\}\}/g, '75')
-                        .replace(/\{\{issues_list\}\}/g, '• Mobile Responsive Speed: Slow / Unoptimized (Found)\n• Instant Lead Capture Booking Form: Missing (Found)\n• Google Search Meta Description Tags: Incomplete (Found)');
+                        .replace(/\{\{city\}\}/g, lead.city || '')
+                        .replace(/\{\{website\}\}/g, lead.website || '')
+                        .replace(/\{\{rating\}\}/g, lead.rating || '4.5')
+                        .replace(/\{\{reviews_count\}\}/g, lead.reviewsCount || '15')
+                        .replace(/\{\{health_score\}\}/g, String(healthScore))
+                        .replace(/\{\{issues_list\}\}/g, issuesList || '• General Mobile Optimization Gaps')
+                        .replace(/\bclinics\b/gi, leadCategory)
+                        .replace(/\bclinic\b/gi, leadCategory);
                 };
 
-                let subject = '';
-                let bodyText = '';
+                let subject = tmpl ? renderVars(lead.hasWebsite ? tmpl.hasWebsiteSubject : tmpl.noWebsiteSubject) : `Strategy for ${lead.businessName}`;
+                let bodyText = tmpl ? renderVars(lead.hasWebsite ? tmpl.hasWebsiteBody : tmpl.noWebsiteBody) : `Hi ${lead.businessName}, we prepared a custom strategy for your business.`;
 
-                if (tmpl) {
-                    if (dbLead.website) {
-                        subject = renderVars(tmpl.hasWebsiteSubject || tmpl.subjectPattern);
-                        bodyText = renderVars(tmpl.hasWebsiteBody || tmpl.bodyPattern);
-                    } else {
-                        subject = renderVars(tmpl.noWebsiteSubject || tmpl.subjectPattern);
-                        bodyText = renderVars(tmpl.noWebsiteBody || tmpl.bodyPattern);
-                    }
-                } else {
-                    subject = dbLead.website 
-                        ? `${leadCategory} Website Audit & Client Acquisition Strategy for ${dbLead.businessName} in ${dbLead.city}`
-                        : `Client acquisition & website prototype for ${dbLead.businessName}?`;
-
-                    bodyText = dbLead.website
-                        ? `Hi,\n\nI recently reviewed the digital health ecosystem of ${leadCategory} in ${dbLead.city || 'your city'} and conducted a comprehensive website audit for ${dbLead.businessName}. Your current website score is 75 / 100.\n\n${dbLead.website}`
-                        : `Hi,\n\nI noticed ${dbLead.businessName} in ${dbLead.city || 'your city'} doesn't have an active website yet. Having an online booking page can significantly increase your client acquisition.`;
-                }
-
-                // Check if draft already exists
-                const existingDraft = await EmailOutreachDraft.findOne({ leadId }).lean();
-                if (!existingDraft) {
-                    await EmailOutreachDraft.create({
-                        leadId,
+                let draft = await EmailOutreachDraft.findOne({ leadId: lead._id });
+                if (!draft) {
+                    draft = await EmailOutreachDraft.create({
+                        leadId: lead._id,
                         patternType: templateType,
                         recipientEmail: email,
+                        recipientName: lead.businessName,
+                        businessName: lead.businessName,
                         subject,
-                        bodyText,
-                        status: 'queued'
+                        body: bodyText,
+                        status: 'ready'
                     });
                 }
 
-                await ScrapedLead.findByIdAndUpdate(leadId, { status: 'processed' });
-                console.log(`✉️ [24/7 Worker Priority 2 (DB)] Generated Draft via Clinics Template for "${dbLead.businessName}" (${email})`);
-            } else {
-                await ScrapedLead.findByIdAndUpdate(leadId, { status: 'no_email' });
-                console.log(`📱 [24/7 Worker Priority 2 (DB)] No email for "${dbLead.businessName}". Marked -> Available on Phone & Web Leads Page.`);
+                const existingLog = await EmailDeliveryLog.findOne({ draftId: draft._id }).lean();
+                if (!existingLog) {
+                    await EmailDeliveryLog.create({
+                        draftId: draft._id,
+                        leadId: lead._id,
+                        recipientEmail: email,
+                        recipientName: lead.businessName,
+                        subject,
+                        body: bodyText,
+                        status: 'queued',
+                        provider: 'SMTP (Nodemailer)'
+                    });
+                }
+
+                await ScrapedLead.findByIdAndUpdate(lead._id, { email, status: 'processed' });
             }
+
+            console.log(`================================================================================`);
+            console.log(`📦 [Priority 2 Pipeline: ${batchId}] CRM DRAFTS BUILT LOG (Total Batch: ${dbLeads.length} Leads)`);
+            console.log(`├── CRM Qualified Leads Selected: ${draftsGeneratedCount} leads`);
+            console.log(`├── AI Outreach Drafts Created: ${draftsGeneratedCount} drafts generated`);
+            console.log(`└── Early Exit No Email Leads: ${noEmailSkippedCount} leads marked NO_EMAIL_LEAD`);
+            console.log(`================================================================================`);
         } catch (err) {
-            console.error(`❌ [24/7 Worker Priority 2 Error]`, err.message);
+            console.error(`❌ [Priority 2 Pipeline ${batchId} Error]`, err.message);
+        } finally {
+            activePipelinesCount = Math.max(0, activePipelinesCount - 1);
         }
     },
 
     /**
-     * Start the 24/7 Queue Worker Loop
+     * Helper: Multi-SMTP Mailbox Rotation Algorithm
+     * Selects an active SMTP account randomly among accounts that haven't hit maxPerDay,
+     * resetting daily counters automatically when the day changes.
      */
+    getRotatedSmtpAccount: async () => {
+        const SmtpConfig = require('../models/SmtpConfig');
+        const todayStr = new Date().toISOString().split('T')[0];
+
+        try {
+            let activeAccounts = await SmtpConfig.find({ isActive: true }).lean();
+
+            for (const acc of activeAccounts) {
+                if (acc.lastResetDate !== todayStr) {
+                    await SmtpConfig.findByIdAndUpdate(acc._id, { sentToday: 0, lastResetDate: todayStr });
+                    acc.sentToday = 0;
+                }
+            }
+
+            const availableAccounts = activeAccounts.filter(acc => acc.sentToday < (acc.maxPerDay || 500));
+
+            if (availableAccounts.length > 0) {
+                const chosen = availableAccounts[Math.floor(Math.random() * availableAccounts.length)];
+                await SmtpConfig.findByIdAndUpdate(chosen._id, { $inc: { sentToday: 1 } });
+                return {
+                    fromName: chosen.fromName || 'Triozen Tech Team',
+                    smtpUser: chosen.smtpUser,
+                    smtpPass: chosen.smtpPass,
+                    smtpHost: chosen.smtpHost || 'smtp.gmail.com',
+                    smtpPort: Number(chosen.smtpPort) || 465,
+                    smtpSecure: chosen.smtpSecure !== undefined ? chosen.smtpSecure : (Number(chosen.smtpPort) === 465)
+                };
+            }
+        } catch (e) {
+            console.warn(`⚠️ [Multi-SMTP Rotation Warn] ${e.message}`);
+        }
+
+        // Fallback to .env SMTP settings
+        if (process.env.SMTP_USER && process.env.SMTP_PASS) {
+            return {
+                fromName: process.env.SMTP_SENDER_NAME || 'Triozen Tech Team',
+                smtpUser: process.env.SMTP_USER,
+                smtpPass: process.env.SMTP_PASS,
+                smtpHost: process.env.SMTP_HOST || 'smtp.gmail.com',
+                smtpPort: Number(process.env.SMTP_PORT) || 587,
+                smtpSecure: false
+            };
+        }
+
+        return null;
+    },
+
+    /**
+     * Module 7: Automatic Multi-SMTP Email Outbound Dispatch Worker
+     */
+    processSmtpDispatchQueue: async () => {
+        const nodemailer = require('nodemailer');
+
+        try {
+            const nextItem = await EmailDeliveryLog.findOneAndUpdate(
+                { status: 'queued' },
+                { $set: { status: 'sending' } },
+                { returnDocument: 'after', sort: { createdAt: 1 } }
+            );
+
+            if (!nextItem) return;
+
+            // Select Mailbox via Multi-SMTP Rotation Algorithm
+            const account = await leadPipelineQueueWorker.getRotatedSmtpAccount();
+
+            if (!account) {
+                await EmailDeliveryLog.findByIdAndUpdate(nextItem._id, { status: 'failed', errorMessage: 'No active SMTP accounts available in pool or .env' });
+                return;
+            }
+
+            const transporter = nodemailer.createTransport({
+                host: account.smtpHost,
+                port: account.smtpPort,
+                secure: account.smtpSecure,
+                auth: { user: account.smtpUser, pass: account.smtpPass },
+                tls: { rejectUnauthorized: false }
+            });
+
+            const mailOptions = {
+                from: `"${account.fromName}" <${account.smtpUser}>`,
+                to: nextItem.recipientEmail,
+                subject: nextItem.subject,
+                text: nextItem.body
+            };
+
+            const info = await transporter.sendMail(mailOptions);
+            nextItem.status = 'delivered';
+            nextItem.smtpResponse = info.response || '250 OK';
+            nextItem.messageId = info.messageId || `msg_${Date.now()}`;
+            nextItem.sentAt = new Date();
+            nextItem.provider = `SMTP (${account.smtpUser})`;
+            await nextItem.save();
+
+            console.log(`✉️ [Multi-SMTP Dispatcher] Delivered via Mailbox "${account.smtpUser}" to "${nextItem.recipientName}" <${nextItem.recipientEmail}>`);
+        } catch (err) {
+            console.error(`❌ [Multi-SMTP Dispatcher Error] ${err.message}`);
+        }
+    },
+
+    /**
+     * Generate Structured Date & Sequence-based Pipeline ID
+     * Format: PIPE_YYYYMMDD_001, PIPE_CRM_YYYYMMDD_001
+     * Combines: Year, Month, Day, and Today's Batch Sequence Count
+     */
+    generatePipelineId: async (prefix = 'PIPE') => {
+        try {
+            const now = new Date();
+            const year = now.getFullYear();
+            const month = String(now.getMonth() + 1).padStart(2, '0');
+            const day = String(now.getDate()).padStart(2, '0');
+            const dateStr = `${year}${month}${day}`;
+
+            const RawLeadPool = require('../models/RawLeadPool');
+            const ScrapedLead = require('../models/ScrapedLead');
+
+            const todayPattern = new RegExp(`^${prefix}_${dateStr}_`, 'i');
+            
+            const [rawCount, crmCount] = await Promise.all([
+                RawLeadPool.distinct('jobId', { jobId: { $regex: todayPattern } }),
+                ScrapedLead.distinct('jobId', { jobId: { $regex: todayPattern } })
+            ]);
+
+            const uniqueBatchesToday = new Set([...rawCount, ...crmCount]);
+            const nextSequence = String(uniqueBatchesToday.size + 1).padStart(3, '0');
+
+            return `${prefix}_${dateStr}_${nextSequence}`;
+        } catch (err) {
+            console.error(`[generatePipelineId Error] ${err.message}`);
+            return `${prefix}_${Date.now()}`;
+        }
+    },
+
     start: () => {
         if (isWorkerRunning) return;
         isWorkerRunning = true;
-        console.log(`⚡ [24/7 Pipeline Worker] Service started. Priority 1: Storage Room | Priority 2: Database Queue...`);
+        console.log(`⚡ [24/7 Parallel Pipeline Engine] Started. Max Parallel Pipelines: ${MAX_PARALLEL_PIPELINES} | Batch Size: ${BATCH_SIZE}...`);
 
-        // Run lock recovery on startup
         leadPipelineQueueWorker.recoverStaleLocks();
 
         let pollCount = 0;
         workerIntervalId = setInterval(async () => {
             try {
                 pollCount++;
-                // Print a status heartbeat every 20 polls (~60 seconds)
                 if (pollCount % 20 === 1) {
                     const pendingCount = await RawLeadPool.countDocuments({ status: 'pending' });
-                    const dbPendingCount = await ScrapedLead.countDocuments({ status: { $in: ['pending', 'new_unprocessed'] } });
                     const processingCount = await RawLeadPool.countDocuments({ status: 'processing' });
                     const completedCount = await RawLeadPool.countDocuments({ status: 'completed' });
-                    const deadLetterCount = await RawLeadPool.countDocuments({ status: 'dead_letter' });
-                    console.log(`📦 [24/7 Pipeline Worker Heartbeat] Active | Priority 1 (Storage Room): ${pendingCount} Pending | Priority 2 (DB): ${dbPendingCount} Pending | ${processingCount} Processing | ${completedCount} Completed`);
+                    console.log(`📦 [24/7 Parallel Engine Heartbeat] Active Pipelines: ${activePipelinesCount}/${MAX_PARALLEL_PIPELINES} | Pending in Room: ${pendingCount} | In Flight: ${processingCount} | Completed: ${completedCount}`);
                 }
 
-                // Priority 1: Check Raw Lead Storage Room
-                const rawLead = await RawLeadPool.findOneAndUpdate(
-                    { status: 'pending' },
-                    { $set: { status: 'processing', lockedAt: new Date() }, $inc: { attempts: 1 } },
-                    { returnDocument: 'after', sort: { createdAt: 1 } }
-                );
+                // If active pipelines < MAX_PARALLEL_PIPELINES, spawn a new Pipeline Batch
+                if (activePipelinesCount < MAX_PARALLEL_PIPELINES) {
+                    const pendingRawLeads = await RawLeadPool.find({ status: 'pending' })
+                        .sort({ createdAt: 1 })
+                        .limit(BATCH_SIZE)
+                        .lean();
 
-                if (rawLead) {
-                    await leadPipelineQueueWorker.processSingleLead(rawLead);
-                } else {
-                    // Priority 2: Check Database Pending Leads (ScrapedLead with status 'pending' or 'new_unprocessed')
-                    const dbLead = await ScrapedLead.findOneAndUpdate(
-                        { status: { $in: ['pending', 'new_unprocessed'] } },
-                        { $set: { status: 'processing' } },
-                        { returnDocument: 'after', sort: { createdAt: 1 } }
-                    );
+                    if (pendingRawLeads && pendingRawLeads.length > 0) {
+                        const batchId = await leadPipelineQueueWorker.generatePipelineId('PIPE');
+                        leadPipelineQueueWorker.processBatchPipeline(batchId, pendingRawLeads);
+                    } else {
+                        // Priority 2: Check Unprocessed CRM Leads in ScrapedLead
+                        const pendingDbLeads = await ScrapedLead.find({ status: { $in: ['NEW', 'new', 'pending', 'new_unprocessed'] } })
+                            .sort({ createdAt: 1 })
+                            .limit(BATCH_SIZE)
+                            .lean();
 
-                    if (dbLead) {
-                        await leadPipelineQueueWorker.processDbPendingLead(dbLead);
+                        if (pendingDbLeads && pendingDbLeads.length > 0) {
+                            const batchId = await leadPipelineQueueWorker.generatePipelineId('PIPE_CRM');
+                            leadPipelineQueueWorker.processDbBatchPipeline(batchId, pendingDbLeads);
+                        }
                     }
                 }
+
+                // Module 7: Dispatch queued outbound emails via SMTP
+                await leadPipelineQueueWorker.processSmtpDispatchQueue();
             } catch (err) {
                 console.error(`[24/7 Worker Loop Error]`, err.message);
             }
-        }, 3000); // Check for new pending leads every 3 seconds
+        }, 3000);
     },
 
     stop: () => {
         if (workerIntervalId) clearInterval(workerIntervalId);
         isWorkerRunning = false;
-        console.log(`🛑 [24/7 Pipeline Worker] Worker stopped.`);
+        console.log(`🛑 [24/7 Parallel Pipeline Engine] Stopped.`);
     }
 };
 

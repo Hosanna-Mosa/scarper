@@ -1,5 +1,26 @@
 const RawLeadPool = require('../../models/RawLeadPool');
+const ScrapedLead = require('../../models/ScrapedLead');
 const scrapeNotifierService = require('../../services/notifier/scrapeNotifierService');
+
+const generateDedupeKey = (place, cityOverride) => {
+    const city = (place.city || place.location || cityOverride || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '') || 'nocity';
+    const phone = (place.phone || place.phoneUnformatted || '').replace(/[^0-9]/g, '') || 'nophone';
+    const rating = place.rating ? place.rating.toString().trim() : (place.totalScore ? place.totalScore.toString().trim() : '0');
+    const reviews = (place.reviewsCount !== undefined && place.reviewsCount !== null) ? place.reviewsCount.toString().trim() : '0';
+    
+    let domain = 'nodomain';
+    const rawUrl = place.website || (place.email && place.email.includes('@') ? place.email.split('@')[1] : '');
+    if (rawUrl) {
+        domain = rawUrl
+            .toLowerCase()
+            .replace(/^https?:\/\//i, '')
+            .replace(/^www\./i, '')
+            .split('/')[0]
+            .replace(/[^a-z0-9]/g, '');
+    }
+
+    return `${city}_${phone}_${rating}_${reviews}_${domain}`;
+};
 
 const batchScrapeController = {
     handleBatchStream: async (req, res) => {
@@ -15,19 +36,15 @@ const batchScrapeController = {
             let duplicateCount = 0;
 
             for (const lead of leadsBatch) {
-                if (!lead.businessName) continue;
+                if (!lead.businessName && !lead.title) continue;
 
-                // Check duplicate in RawLeadPool
-                const existingInPool = await RawLeadPool.findOne({
-                    city: city || lead.city,
-                    businessName: lead.businessName,
-                    $or: [
-                        { phone: lead.phone },
-                        { address: lead.address }
-                    ]
-                }).lean();
+                const dedupeKey = generateDedupeKey(lead, city);
 
-                if (existingInPool) {
+                // Check duplicate in RawLeadPool or ScrapedLead
+                const existingInPool = await RawLeadPool.findOne({ dedupeKey }).lean();
+                const existingInCrm = await ScrapedLead.findOne({ dedupeKey }).lean();
+
+                if (existingInPool || existingInCrm) {
                     duplicateCount++;
                     continue;
                 }
@@ -35,7 +52,7 @@ const batchScrapeController = {
                 await RawLeadPool.create({
                     jobId,
                     source: 'GoogleMaps',
-                    businessName: lead.businessName,
+                    businessName: lead.businessName || lead.title,
                     city: city || lead.city || 'Unknown',
                     phone: lead.phone || null,
                     website: lead.website || null,
@@ -46,6 +63,7 @@ const batchScrapeController = {
                     reviewsCount: lead.reviewsCount || 0,
                     categoryName: lead.categoryName || business || null,
                     gmapsUrl: lead.gmapsUrl || null,
+                    dedupeKey,
                     status: 'pending'
                 });
                 savedCount++;

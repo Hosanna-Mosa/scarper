@@ -585,6 +585,50 @@ const leadPipelineQueueWorker = {
         }
     },
 
+    monitorActiveScrapeJobs: async () => {
+        try {
+            const ScrapeJob = require('../models/ScrapeJob');
+            const googlemapsService = require('../services/scraper/googlemapsService');
+
+            const activeJobs = await ScrapeJob.find({ status: { $in: ['started', 'running'] } }).lean();
+            if (!activeJobs || activeJobs.length === 0) return;
+
+            for (const job of activeJobs) {
+                try {
+                    const statusRes = await googlemapsService.getStatus(job.jobId);
+                    const progress = statusRes.percentComplete || statusRes.progress || job.progress || 0;
+                    const status = statusRes.status || 'running';
+
+                    console.log(`📡 [Background Scraper Monitor] Job "${job.name}" (${job.jobId}) -> Status: "${status}" | Progress: ${progress}% | Scraped: ${statusRes.processedCount || 0}`);
+
+                    await ScrapeJob.findOneAndUpdate(
+                        { jobId: job.jobId },
+                        { status, progress }
+                    );
+
+                    if (status === 'completed' || status === 'done' || progress >= 100) {
+                        console.log(`✅ [Background Scraper Monitor] Job "${job.name}" (${job.jobId}) COMPLETED! Fetching & depositing scraped results into Storage Room...`);
+                        
+                        const googlemapsController = require('../controllers/scraper/googlemapsController');
+                        const mockReq = { params: { jobId: job.jobId }, body: job.params || {} };
+                        const mockRes = {
+                            json: (data) => {
+                                console.log(`📦 [Background Scraper Monitor] Results deposited for job ${job.jobId}. Total: ${data?.data?.count || 0}`);
+                            },
+                            status: () => mockRes
+                        };
+                        await googlemapsController.getResults(mockReq, mockRes, () => {});
+                        await ScrapeJob.findOneAndUpdate({ jobId: job.jobId }, { status: 'done', progress: 100 });
+                    }
+                } catch (jErr) {
+                    console.warn(`⚠️ [Background Scraper Monitor Warning] Job ${job.jobId}: ${jErr.message}`);
+                }
+            }
+        } catch (err) {
+            console.error(`[Background Scraper Monitor Error] ${err.message}`);
+        }
+    },
+
     start: () => {
         if (isWorkerRunning) return;
         isWorkerRunning = true;
@@ -629,6 +673,9 @@ const leadPipelineQueueWorker = {
 
                 // Module 7: Dispatch queued outbound emails via SMTP
                 await leadPipelineQueueWorker.processSmtpDispatchQueue();
+
+                // Background Monitor: Track active running scrape jobs in MongoDB
+                await leadPipelineQueueWorker.monitorActiveScrapeJobs();
             } catch (err) {
                 console.error(`[24/7 Worker Loop Error]`, err.message);
             }

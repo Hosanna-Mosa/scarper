@@ -60,14 +60,15 @@ const LeadList: React.FC = () => {
   // Row Action Dropdown Focus
   const [activeRowMenu, setActiveRowMenu] = useState<string | null>(null);
 
-  // Debounced search logic
+  // Debounced search logic - only update when localSearch actually changes
   useEffect(() => {
+    if (localSearch === search) return;
     const timer = setTimeout(() => {
       setSearch(localSearch);
       setPage(1);
     }, 500);
     return () => clearTimeout(timer);
-  }, [localSearch, setSearch, setPage]);
+  }, [localSearch]);
 
   // Persist column choices
   useEffect(() => {

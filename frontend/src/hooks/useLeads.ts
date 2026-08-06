@@ -44,6 +44,8 @@ export interface LeadFilters {
 
 export const useLeads = (initialPage = 1, initialLimit = 10) => {
   const [leads, setLeads] = useState<Lead[]>([]);
+  const [page, setPage] = useState<number>(initialPage);
+  const [limit, setLimit] = useState<number>(initialLimit);
   const [pagination, setPagination] = useState<PaginationInfo>({
     page: initialPage,
     limit: initialLimit,
@@ -63,8 +65,8 @@ export const useLeads = (initialPage = 1, initialLimit = 10) => {
     setError(null);
     try {
       const params = {
-        page: pagination.page,
-        limit: pagination.limit,
+        page,
+        limit,
         search: search.trim() || undefined,
         sortBy,
         ...filters
@@ -74,7 +76,12 @@ export const useLeads = (initialPage = 1, initialLimit = 10) => {
       
       if (response.success) {
         setLeads(response.data || []);
-        setPagination(response.pagination);
+        setPagination(response.pagination || {
+          page,
+          limit,
+          totalPages: Math.ceil((response.data || []).length / limit) || 1,
+          totalItems: (response.data || []).length
+        });
       } else {
         setError('Server returned an unsuccessful response.');
       }
@@ -84,25 +91,21 @@ export const useLeads = (initialPage = 1, initialLimit = 10) => {
     } finally {
       setLoading(false);
     }
-  }, [pagination.page, pagination.limit, search, sortBy, JSON.stringify(filters)]);
+  }, [page, limit, search, sortBy, JSON.stringify(filters)]);
 
   useEffect(() => {
     fetchLeads();
   }, [fetchLeads]);
 
-  // Page setters
-  const setPage = (page: number) => {
-    setPagination(prev => ({ ...prev, page }));
-  };
-
-  const setLimit = (limit: number) => {
-    setPagination(prev => ({ ...prev, limit, page: 1 }));
+  const handleSetLimit = (newLimit: number) => {
+    setLimit(newLimit);
+    setPage(1);
   };
 
   const resetFilters = () => {
     setFilters({});
     setSearch('');
-    setPagination(prev => ({ ...prev, page: 1 }));
+    setPage(1);
   };
 
   return {
@@ -117,7 +120,7 @@ export const useLeads = (initialPage = 1, initialLimit = 10) => {
     filters,
     setFilters,
     setPage,
-    setLimit,
+    setLimit: handleSetLimit,
     resetFilters,
     refresh: fetchLeads
   };

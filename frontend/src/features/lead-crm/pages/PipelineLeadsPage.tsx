@@ -81,6 +81,10 @@ const PipelineLeadsPage: React.FC = () => {
   };
 
   useEffect(() => {
+    setPage(1);
+  }, [pipelineId, moduleKey]);
+
+  useEffect(() => {
     fetchLeads();
   }, [pipelineId, moduleKey, page, search]);
 

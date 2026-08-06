@@ -356,7 +356,7 @@ class WorkflowEngineService {
                 const outreachDraft = await EmailOutreachDraft.create({
                     leadId: lead._id,
                     businessName: lead.businessName,
-                    recipientEmail: lead.email || 'contact@business.com',
+                    recipientEmail: lead.email || null,
                     subject,
                     body,
                     status: 'ready'

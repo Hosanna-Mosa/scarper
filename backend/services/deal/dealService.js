@@ -47,7 +47,7 @@ class DealService {
             leadId: data.leadId || null,
             company: data.company || lead?.businessName || 'Target Client',
             contactName: data.contactName || 'Lead Contact',
-            contactEmail: data.contactEmail || lead?.email || 'contact@client.com',
+            contactEmail: data.contactEmail || lead?.email || null,
             value: data.value || 0,
             currency: data.currency || 'INR',
             probability: data.probability || 50,

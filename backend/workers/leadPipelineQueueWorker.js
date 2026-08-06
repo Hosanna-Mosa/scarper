@@ -107,14 +107,6 @@ const leadPipelineQueueWorker = {
 
                 // Check if email already existed in raw scraped data
                 let initialEmail = rawLead.email || null;
-                if (!initialEmail && rawLead.website && rawLead.website !== 'N/A') {
-                    try {
-                        const domainMatch = rawLead.website.replace(/^https?:\/\//i, '').split('/')[0].replace(/^www\./i, '');
-                        if (domainMatch && domainMatch.includes('.')) {
-                            initialEmail = `contact@${domainMatch}`;
-                        }
-                    } catch (e) {}
-                }
 
                 // Import unique lead to ScrapedLead
                 const savedLead = await ScrapedLead.create({
@@ -358,14 +350,6 @@ const leadPipelineQueueWorker = {
 
             for (const lead of dbLeads) {
                 let email = lead.email || null;
-                if (!email && lead.website && lead.website !== 'N/A') {
-                    try {
-                        const domainMatch = lead.website.replace(/^https?:\/\//i, '').split('/')[0].replace(/^www\./i, '');
-                        if (domainMatch && domainMatch.includes('.')) {
-                            email = `contact@${domainMatch}`;
-                        }
-                    } catch (e) {}
-                }
 
                 const hasValidEmail = Boolean(email && email !== 'N/A' && email.includes('@'));
 

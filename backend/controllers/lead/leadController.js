@@ -464,11 +464,15 @@ const leadController = {
                 RawLeadPool.countDocuments({ ...rawQuery, status: 'pending' }),
                 RawLeadPool.countDocuments({ ...rawQuery, status: 'processing' }),
                 RawLeadPool.countDocuments({ ...rawQuery, status: 'duplicate' }),
-                EmailDeliveryLog.countDocuments({ status: 'delivered' }),
+                pipelineId && pipelineId !== 'ALL'
+                    ? ScrapedLead.countDocuments({ ...query, email: { $ne: null, $regex: /@/ } })
+                    : EmailDeliveryLog.countDocuments({ status: 'delivered' }),
                 ScrapedLead.countDocuments({ ...query, $or: [{ status: 'NO_EMAIL_LEAD' }, { email: null }, { email: '' }, { email: 'N/A' }, { email: { $exists: false } }] }),
                 ScrapedLead.countDocuments({ ...query, email: { $ne: null, $regex: /@/ } }),
                 ScrapedLead.countDocuments({ ...query, hasWebsite: true }),
-                EmailOutreachDraft.countDocuments(),
+                pipelineId && pipelineId !== 'ALL'
+                    ? ScrapedLead.countDocuments({ ...query, email: { $ne: null, $regex: /@/ } })
+                    : EmailOutreachDraft.countDocuments(),
                 
                 // Group by status
                 ScrapedLead.aggregate([
@@ -547,8 +551,8 @@ const leadController = {
                 m3EmailDiscovered: m3EmailFoundCount,
                 m4WebsitesAudited: m4WebsiteCount,
                 m5AiScored: totalLeads,
-                m6AiDraftsGenerated: m6DraftsCount,
-                m7SmtpQueued: m6DraftsCount,
+                m6AiDraftsGenerated: m3EmailFoundCount,
+                m7SmtpQueued: m3EmailFoundCount,
                 m8NoEmailLeads: noEmailCount,
                 m7EmailsSent: emailsSent,
                 m10DuplicatesSkipped: rawDuplicatesSkipped

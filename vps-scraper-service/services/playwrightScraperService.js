@@ -14,14 +14,15 @@ async function sendBatchToBackend(jobId, business, city, leadsBatch, isComplete 
   if (!leadsBatch || (leadsBatch.length === 0 && !isComplete)) return;
   return new Promise((resolve) => {
     try {
-      const backendUrl = process.env.BACKEND_URL || 'http://localhost:5000';
+      const backendUrl = process.env.BACKEND_URL || 'http://127.0.0.1:5000';
       const u = new url.URL(`${backendUrl}/api/scrape/batch`);
       const payload = JSON.stringify({ jobId, business, city, leadsBatch, isComplete });
+      const client = u.protocol === 'https:' ? https : http;
 
-      const req = http.request({
+      const req = client.request({
         hostname: u.hostname,
-        port: u.port,
-        path: u.pathname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -34,12 +35,13 @@ async function sendBatchToBackend(jobId, business, city, leadsBatch, isComplete 
       });
 
       req.on('error', (err) => {
-        console.warn(`⚠️ [Batch Stream Warn] Could not stream batch to backend: ${err.message}`);
+        console.warn(`⚠️ [Batch Stream Warn] Could not stream batch to backend (${u.href}): ${err.message}`);
         resolve(false);
       });
       req.write(payload);
       req.end();
     } catch (e) {
+      console.warn(`⚠️ [Batch Stream Exception] ${e.message}`);
       resolve(false);
     }
   });
